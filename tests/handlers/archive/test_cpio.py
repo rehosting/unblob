@@ -1,7 +1,15 @@
+import os
+from pathlib import Path
+
 import pytest
 
 from unblob.file_utils import File, InvalidInputFormat
-from unblob.handlers.archive.cpio import PortableASCIIParser, PortableOldASCIIParser
+from unblob.handlers.archive.cpio import (
+    PortableASCIIExtractor,
+    PortableASCIIHandler,
+    PortableASCIIParser,
+    PortableOldASCIIParser,
+)
 
 
 def old_ascii_entry(
@@ -63,3 +71,49 @@ def test_parse_rejects_negative_filesize(parser, entry):
 
     with pytest.raises(InvalidInputFormat):
         parser(file, 0).parse()
+
+
+def newc_member(name: bytes, mode: int, content: bytes = b"") -> bytes:
+    fields = [0, mode, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(name) + 1, 0]
+    header = b"070701" + b"".join(b"%08x" % field for field in fields)
+    member = header + name + b"\x00"
+    member += b"\x00" * (-len(member) % 4)
+    return member + content + b"\x00" * (-len(content) % 4)
+
+
+def test_names_that_are_not_utf8_are_kept(tmp_path):
+    archive = tmp_path / "archive.cpio"
+    archive.write_bytes(
+        newc_member(b"before", 0o100644, b"1")
+        + newc_member(b"caf\xe8", 0o100644, b"2")
+        + newc_member(b"caf\xe9", 0o100755, b"3")
+        + newc_member(b"link", 0o120777, b"caf\xe9")
+        + newc_member(b"after", 0o100644, b"4")
+        + newc_member(b"TRAILER!!!", 0)
+    )
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+
+    PortableASCIIExtractor().extract(archive, outdir)
+
+    assert sorted(os.fsencode(path.name) for path in outdir.iterdir()) == [
+        b"after",
+        b"before",
+        b"caf\xe8",
+        b"caf\xe9",
+        b"link",
+    ]
+    assert (outdir / os.fsdecode(b"caf\xe9")).read_bytes() == b"3"
+    assert (outdir / "link").readlink() == Path(os.fsdecode(b"caf\xe9"))
+
+
+def test_archive_starts_at_its_first_member_before_a_non_utf8_name():
+    content = (
+        newc_member(b"before", 0o100644, b"1")
+        + newc_member(b"caf\xe9", 0o100644, b"2")
+        + newc_member(b"TRAILER!!!", 0)
+    )
+    chunk = PortableASCIIHandler().calculate_chunk(File.from_bytes(content), 0)
+
+    assert chunk is not None
+    assert (chunk.start_offset, chunk.end_offset) == (0, len(content))

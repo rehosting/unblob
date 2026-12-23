@@ -266,10 +266,7 @@ class JFFS2Extractor(Extractor):
             names.append(parent.name)
             pino = parent.pino
         names.reverse()
-        try:
-            parts = [n.decode() for n in names]
-        except UnicodeDecodeError:
-            return None
+        parts = [os.fsdecode(n) for n in names]
         if not all(parts):
             return None
         return Path(*parts)

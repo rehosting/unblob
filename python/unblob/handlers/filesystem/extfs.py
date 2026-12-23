@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -107,7 +108,7 @@ class ExtFSExtractor(Command):
         request = "".join(f'stat "{source_path(p)}"\n' for p in entries) + "quit\n"
         proc = subprocess.run(
             ["debugfs", str(inpath)],
-            input=request.encode(),
+            input=os.fsencode(request),
             capture_output=True,
             timeout=COMMAND_TIMEOUT,
             check=False,

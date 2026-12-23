@@ -169,10 +169,8 @@ class CPIOParserBase:
                     "CPIO entry filename is not null-byte terminated"
                 )
 
-            try:
-                filename = snull(tmp_filename).decode("utf-8")
-            except UnicodeDecodeError as e:
-                raise InvalidInputFormat from e
+            # File names are bytes, not text: keep the ones that are not UTF-8.
+            filename = os.fsdecode(snull(tmp_filename))
 
             if filename == CPIO_TRAILER_NAME:
                 current_offset += self._pad_content(c_filesize)
@@ -250,9 +248,11 @@ class CPIOParserBase:
             return True
         elif stat.S_ISLNK(entry.mode):
             link_path = Path(
-                snull(
-                    self.file[entry.start_offset : entry.start_offset + entry.size]
-                ).decode("utf-8")
+                os.fsdecode(
+                    snull(
+                        self.file[entry.start_offset : entry.start_offset + entry.size]
+                    )
+                )
             )
             fs.create_symlink(src=link_path, dst=entry.path)
         elif (

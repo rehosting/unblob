@@ -1,4 +1,9 @@
+import os
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from unblob.file_utils import File
 from unblob.finder import search_chunks
@@ -58,3 +63,26 @@ def test_reduced_oss_fuzz_extfs_input_is_rejected_without_exception_reports(
 
     assert chunks == []
     assert task_result.reports == []
+
+
+@pytest.mark.skipif(
+    not (shutil.which("mke2fs") and shutil.which("debugfs")),
+    reason="needs e2fsprogs",
+)
+def test_special_mode_bits_are_restored_next_to_a_non_utf8_name(tmp_path):
+    source = tmp_path / "source"
+    (source / "sticky").mkdir(parents=True)
+    (source / "sticky").chmod(0o1777)
+    (source / os.fsdecode(b"caf\xe9")).write_bytes(b"x")
+    image = tmp_path / "image.ext4"
+    subprocess.run(
+        ["mke2fs", "-q", "-t", "ext4", "-d", str(source), str(image), "4M"],
+        check=True,
+    )
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+
+    EXTHandler.EXTRACTOR.extract(image, outdir)
+
+    assert (outdir / os.fsdecode(b"caf\xe9")).read_bytes() == b"x"
+    assert (outdir / "sticky").stat().st_mode & 0o7777 == 0o1777
