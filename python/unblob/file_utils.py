@@ -790,6 +790,17 @@ class FileSystem:
                 )
             )
 
+    def chown(self, path: Path, uid: int, gid: int):
+        """Set the owner of a file, or of a symlink itself.
+
+        Only root can do this, for other users files keep their current owner.
+        """
+        logger.debug("change owner", path=path, uid=uid, gid=gid, _verbosity=3)
+        if not self.has_root_permissions:
+            return
+        safe_path = self._find_symlink(path) or self._get_extraction_path(path, "chown")
+        os.chown(safe_path, uid, gid, follow_symlinks=False)
+
     def chmod(self, path: Path, mode: int):
         """Set the right bits of a file."""
         logger.debug("change file mode bits")
