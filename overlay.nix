@@ -34,6 +34,13 @@ final: prev:
     };
   });
 
+  # jefferson decodes every JFFS2 file name as strict UTF-8 and exits at the
+  # first one that is not, so the rest of the filesystem is never written. Not
+  # fixed upstream (onekey-sec/jefferson); drop the patch once it is.
+  jefferson = prev.jefferson.overridePythonAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./jefferson-non-utf8-names.patch ];
+  });
+
   pythonPackagesExtensions = (prev.pythonPackagesExtensions or [ ]) ++ [
     (python-final: python-prev: {
       # The arpy on PyPI/nixpkgs (2.3.0, viraptor) crashes on ar archives that
