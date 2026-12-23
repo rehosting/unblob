@@ -1,3 +1,4 @@
+import errno
 from pathlib import Path
 
 import pytest
@@ -28,3 +29,16 @@ def pytest_collection_modifyitems(config, items):
 def task_result():
     task = Task(path=Path("/nonexistent"), depth=0, blob_id="")
     return TaskResult(task=task)
+
+
+@pytest.fixture
+def setuid_allowed(tmp_path_factory):
+    """Skip the test where setuid is not permitted, e.g. in the sandbox of Nix."""
+    path = tmp_path_factory.mktemp("setuid") / "file"
+    path.touch()
+    try:
+        path.chmod(0o4755)
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            raise
+        pytest.skip("setuid is not permitted here")

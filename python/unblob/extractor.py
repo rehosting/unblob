@@ -12,8 +12,9 @@ from .report import MaliciousSymlinkRemoved
 
 logger = get_logger()
 
-FILE_PERMISSION_MASK = 0o644
-DIR_PERMISSION_MASK = 0o775
+# Added to what the current user could not process otherwise
+FILE_PERMISSION_MASK = 0o400
+DIR_PERMISSION_MASK = 0o700
 
 
 def carve_chunk_to_file(carve_path: Path, file: File, chunk: Chunk):
@@ -23,20 +24,23 @@ def carve_chunk_to_file(carve_path: Path, file: File, chunk: Chunk):
 
 
 def fix_permission(path: Path):
+    """Give the owner access to path, if the current user can not process it.
+
+    The modes are part of what was extracted, so they are kept otherwise. As root
+    (including fakeroot) everything is accessible, and no mode is ever changed.
+    """
     if path.is_symlink():
         return
 
-    if not path.exists():
+    if path.is_file():
+        needed_access, mask = os.R_OK, FILE_PERMISSION_MASK
+    elif path.is_dir():
+        needed_access, mask = os.R_OK | os.W_OK | os.X_OK, DIR_PERMISSION_MASK
+    else:
         return
 
-    mode = path.stat().st_mode
-
-    if path.is_file():
-        mode |= FILE_PERMISSION_MASK
-    elif path.is_dir():
-        mode |= DIR_PERMISSION_MASK
-
-    path.chmod(mode)
+    if not os.access(path, needed_access):
+        path.chmod(path.stat().st_mode | mask)
 
 
 def is_recursive_link(path: Path) -> bool:

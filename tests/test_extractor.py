@@ -1,4 +1,5 @@
 import itertools
+import os
 from pathlib import Path, PosixPath
 
 import pytest
@@ -34,9 +35,10 @@ def test_carve_unknown_chunk(tmp_path: Path):
     assert written_path.read_bytes() == unchanged_content
 
 
-def test_fix_permission(tmpdir: Path):
-    tmpdir = PosixPath(tmpdir / "dir")
-    tmpfile = PosixPath(tmpdir / "file.txt")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can access everything")
+def test_fix_permission(tmp_path: Path):
+    tmpdir = tmp_path / "dir"
+    tmpfile = tmp_path / "file.txt"
 
     for user, group, others in itertools.product(range(8), repeat=3):
         permission = (user << 6) + (group << 3) + others
@@ -52,21 +54,37 @@ def test_fix_permission(tmpdir: Path):
         tmpdir.rmdir()
 
 
-def test_fix_extracted_directory(tmpdir: Path, task_result: TaskResult):
-    tmpdir = PosixPath(tmpdir)
-    subdir = PosixPath(tmpdir / "testdir2")
+def test_fix_extracted_directory(tmp_path: Path, task_result: TaskResult):
+    subdir = tmp_path / "testdir2"
     subdir.mkdir()
-    tmpfile = PosixPath(subdir / "file.txt")
+    tmpfile = subdir / "file.txt"
     tmpfile.touch()
 
     tmpfile.chmod(0o200)
     subdir.chmod(0o200)
-    tmpdir.chmod(0o200)
+    tmp_path.chmod(0o200)
 
-    fix_extracted_directory(tmpdir, task_result)
-    assert (tmpdir.stat().st_mode & 0o777) == 0o775
-    assert (subdir.stat().st_mode & 0o777) == 0o775
-    assert (tmpfile.stat().st_mode & 0o777) == 0o644
+    fix_extracted_directory(tmp_path, task_result)
+    assert os.access(tmp_path, os.R_OK | os.W_OK | os.X_OK)
+    assert os.access(subdir, os.R_OK | os.W_OK | os.X_OK)
+    assert os.access(tmpfile, os.R_OK)
+
+
+@pytest.mark.usefixtures("setuid_allowed")
+def test_fix_extracted_directory_keeps_modes(tmp_path: Path, task_result: TaskResult):
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    tmpfile = subdir / "file.txt"
+    tmpfile.touch()
+
+    tmpfile.chmod(0o4500)
+    subdir.chmod(0o1700)
+    tmp_path.chmod(0o750)
+
+    fix_extracted_directory(tmp_path, task_result)
+    assert (tmp_path.stat().st_mode & 0o7777) == 0o750
+    assert (subdir.stat().st_mode & 0o7777) == 0o1700
+    assert (tmpfile.stat().st_mode & 0o7777) == 0o4500
 
 
 def test_fix_recursive_symlink(tmpdir: Path, task_result: TaskResult):
