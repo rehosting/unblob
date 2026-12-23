@@ -34,5 +34,11 @@ final: prev:
     };
   });
 
+  # jefferson stops at the first file name that is not valid UTF-8, and the rest
+  # of the file system is missing. Drop the patch once this is fixed there.
+  jefferson = prev.jefferson.overridePythonAttrs (super: {
+    patches = (super.patches or [ ]) ++ [ ./jefferson-non-utf8-names.patch ];
+  });
+
   unblob = final.callPackage ./package.nix { };
 }

@@ -1,0 +1,28 @@
+diff --git a/jefferson/cli.py b/jefferson/cli.py
+index 9e4a01c..58f30cc 100644
+--- a/jefferson/cli.py
++++ b/jefferson/cli.py
+@@ -50,6 +50,8 @@ def cli(
+ 
+ 
+ def main():
++    # File names are printed, and they need not be valid UTF-8.
++    sys.stdout.reconfigure(errors="backslashreplace")
+     try:
+         ctx = cli.make_context("jefferson", sys.argv[1:])
+     except click.ClickException as e:
+diff --git a/jefferson/jffs2.py b/jefferson/jffs2.py
+index b8c2e09..c30e5d0 100644
+--- a/jefferson/jffs2.py
++++ b/jefferson/jffs2.py
+@@ -339,8 +339,8 @@ def dump_fs(fs, target):
+         node_names = []
+ 
+         for pnode in pnodes:
+-            node_names.append(pnode.name.decode())
+-        node_names.append(dirent.name.decode())
++            node_names.append(os.fsdecode(pnode.name))
++        node_names.append(os.fsdecode(dirent.name))
+         path = "/".join(node_names)
+ 
+         target_path = os.path.realpath(os.path.join(target, path))

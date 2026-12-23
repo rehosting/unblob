@@ -1,3 +1,4 @@
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -66,10 +67,17 @@ def test_reduced_oss_fuzz_extfs_input_is_rejected_without_exception_reports(
 
 @pytest.mark.usefixtures("setuid_allowed")
 def test_permissions_are_kept(tmp_path: Path):
-    modes = {"tmp": 0o1777, 'tmp/a "quoted" name': 0o4711, "readonly": 0o2555}
+    not_utf8 = os.fsdecode(b"tmp/caf\xe9")
+    modes = {
+        "tmp": 0o1777,
+        'tmp/a "quoted" name': 0o4711,
+        not_utf8: 0o2755,
+        "readonly": 0o2555,
+    }
     source = tmp_path / "source"
     (source / "tmp").mkdir(parents=True)
     (source / 'tmp/a "quoted" name').touch()
+    (source / not_utf8).touch()
     (source / "readonly").mkdir()
     (source / "link").symlink_to("/etc/passwd")
     for name, mode in modes.items():

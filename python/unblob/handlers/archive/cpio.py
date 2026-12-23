@@ -191,10 +191,8 @@ class CPIOParserBase:
         tmp_filename = self.file.read(c_namesize)
         if len(tmp_filename) != c_namesize or not tmp_filename.endswith(b"\x00"):
             raise InvalidInputFormat("CPIO entry filename is not null-byte terminated")
-        try:
-            return snull(tmp_filename).decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise InvalidInputFormat from e
+        # names are bytes, they are not necessarily valid UTF-8
+        return os.fsdecode(snull(tmp_filename))
 
     def parse(self, fs: FileSystem | None = None):
         while True:
@@ -234,7 +232,7 @@ class CPIOParserBase:
                 mode=entry.mode,
             )
         elif stat.S_ISLNK(entry.mode):
-            payload_link = snull(self.file.read(entry.size)).decode("utf-8")
+            payload_link = os.fsdecode(snull(self.file.read(entry.size)))
             link_target = entry.link or payload_link
             fs.create_symlink(src=link_target, dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
@@ -398,7 +396,7 @@ class PortableASCIIWithCRCParser(PortableASCIIParser):
             for chunk in iterate_file(self.file, self.file.tell(), entry.size):
                 calculated_checksum += sum(chunk)
                 content.extend(chunk)
-            link_target = snull(bytes(content)).decode("utf-8")
+            link_target = os.fsdecode(snull(bytes(content)))
             fs.create_symlink(src=link_target, dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
             fs.mkdir(entry.path, parents=True, exist_ok=True)

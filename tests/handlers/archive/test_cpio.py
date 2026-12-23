@@ -7,11 +7,13 @@ import pytest
 from unblob.file_utils import File, FileSystem, InvalidInputFormat
 from unblob.handlers.archive.cpio import (
     CPIOEntry,
+    PortableASCIIHandler,
     PortableASCIIParser,
     PortableASCIIWithCRCParser,
     PortableOldASCIIParser,
     StrippedCPIOParser,
 )
+from unblob.testing import find_chunks
 
 
 def old_ascii_entry(
@@ -168,3 +170,42 @@ def test_symlink_targets_are_kept(parser, magic: bytes, target: str, tmp_path: P
     parser(File.from_bytes(archive), 0).parse(FileSystem(tmp_path))
 
     assert os.readlink(tmp_path / "sh") == target  # noqa: PTH115
+
+
+@pytest.mark.parametrize(
+    "parser, magic",
+    [(PortableASCIIParser, b"070701"), (PortableASCIIWithCRCParser, b"070702")],
+)
+def test_names_that_are_not_utf8_are_kept(parser, magic: bytes, tmp_path: Path):
+    archive = b"".join(
+        [
+            ascii_member(b"before", 0o100644, b"1", magic=magic),
+            ascii_member(b"caf\xe8", 0o100644, b"2", magic=magic),
+            ascii_member(b"caf\xe9", 0o100644, b"3", magic=magic),
+            ascii_member(b"link", 0o120777, b"caf\xe9", magic=magic),
+            ascii_member(b"TRAILER!!!", 0, magic=magic),
+        ]
+    )
+
+    parser(File.from_bytes(archive), 0).parse(FileSystem(tmp_path))
+
+    assert sorted(os.fsencode(entry.name) for entry in tmp_path.iterdir()) == [
+        b"before",
+        b"caf\xe8",
+        b"caf\xe9",
+        b"link",
+    ]
+    assert (tmp_path / os.fsdecode(b"caf\xe9")).read_bytes() == b"3"
+    assert (tmp_path / "link").readlink() == Path(os.fsdecode(b"caf\xe9"))
+
+
+def test_name_that_is_not_utf8_is_part_of_the_chunk():
+    archive = b"".join(
+        [
+            ascii_member(b"before", 0o100644, b"1"),
+            ascii_member(b"caf\xe9", 0o100644, b"2"),
+            ascii_member(b"TRAILER!!!", 0),
+        ]
+    )
+
+    assert find_chunks(PortableASCIIHandler, archive) == [(0, len(archive))]
