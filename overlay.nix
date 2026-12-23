@@ -40,5 +40,25 @@ final: prev:
     patches = (super.patches or [ ]) ++ [ ./jefferson-non-utf8-names.patch ];
   });
 
+  pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+    (python-final: python-prev: {
+      # Earlier versions fail on archives that have a 64-bit symbol table.
+      arpy =
+        if final.lib.versionAtLeast python-prev.arpy.version "2.4.0" then
+          python-prev.arpy
+        else
+          python-prev.arpy.overridePythonAttrs {
+            version = "2.4.0";
+            src = final.fetchFromGitHub {
+              owner = "onekey-sec";
+              repo = "arpy";
+              tag = "2.4.0";
+              hash = "sha256-SOJuk2JY952g6O3Tn2YA4Z3mYOnusERXmsHbfzD44kE=";
+            };
+            nativeCheckInputs = [ python-final.pytest ];
+          };
+    })
+  ];
+
   unblob = final.callPackage ./package.nix { };
 }
