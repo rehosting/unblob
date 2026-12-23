@@ -5,7 +5,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from structlog import get_logger
 
-from unblob.file_utils import File, InvalidInputFormat, iterate_file
+from unblob.file_utils import File, InvalidInputFormat, iterate_file, round_up
 from unblob.models import (
     Endian,
     Extractor,
@@ -25,7 +25,7 @@ C_DEFINITIONS = r"""
     typedef struct dlink_shrs_header {
         char magic[4];                   /* SHRS */
         uint32 file_size;                /* Length of decrypted firmware in bytes */
-        uint32 file_size_no_padding;     /* Length of decrypted firmware - padding */
+        uint32 encrypted_size;           /* Length of encrypted firmware in bytes, with padding */
         char iv[16];                     /* Length of AES 128 cbc IV */
         char decrypted_key_digest[64];          /* SHA512 64 byte message digest of decrypted firmware + key */
         char decrypted_digest[64];              /* SHA512 64 byte message digest of decrypted firmware */
@@ -37,7 +37,7 @@ C_DEFINITIONS = r"""
 """
 
 KEY = bytes.fromhex("c05fbf1936c99429ce2a0781f08d6ad8")
-sha512 = hashlib.sha512()
+AES_BLOCK_SIZE = 16
 
 
 class SHRSExtractor(Extractor):
@@ -52,14 +52,14 @@ class SHRSExtractor(Extractor):
             )
             cipher = Cipher(algorithms.AES(KEY), modes.CBC(header.iv))
             decryptor = cipher.decryptor()
-            outfile = outpath.open("wb")
-            ciphertext = file.read(1024)
-            while ciphertext and len(ciphertext) % 16 == 0:
-                plaintext = decryptor.update(ciphertext)
-                outfile.write(plaintext)
-                ciphertext = file.read(1024)
-        outfile.write(decryptor.finalize())
-        outfile.close()
+            encrypted_size = round_up(header.file_size, AES_BLOCK_SIZE)
+            remaining = header.file_size
+            with outpath.open("wb") as outfile:
+                for chunk in iterate_file(file, file.tell(), encrypted_size):
+                    # the padding of the last block is not part of the firmware
+                    plaintext = decryptor.update(chunk)[:remaining]
+                    remaining -= len(plaintext)
+                    outfile.write(plaintext)
 
 
 class SHRSHandler(StructHandler):
@@ -91,7 +91,7 @@ class SHRSHandler(StructHandler):
         digest_state = hashlib.sha512()
         digest_start = file.tell()
 
-        for chunk in iterate_file(file, digest_start, header.file_size_no_padding):
+        for chunk in iterate_file(file, digest_start, header.encrypted_size):
             digest_state.update(chunk)
 
         file.seek(digest_start, io.SEEK_SET)
@@ -106,5 +106,7 @@ class SHRSHandler(StructHandler):
 
         return ValidChunk(
             start_offset=start_offset,
-            end_offset=start_offset + len(header) + header.file_size,
+            end_offset=start_offset
+            + len(header)
+            + round_up(header.file_size, AES_BLOCK_SIZE),
         )

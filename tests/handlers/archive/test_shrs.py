@@ -1,10 +1,12 @@
 import hashlib
 import struct
+from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from unblob.file_utils import InvalidInputFormat
-from unblob.handlers.archive.dlink.shrs import SHRSHandler
+from unblob.handlers.archive.dlink.shrs import KEY, SHRSHandler
 from unblob.testing import calculate_chunk
 
 HEADER_SIZE = 4 + 4 + 4 + 16 + 3 * 64 + 3 * 512
@@ -15,7 +17,7 @@ def build_image(file_size: int, payload: bytes) -> bytes:
         [
             b"SHRS",
             struct.pack(">I", file_size),
-            struct.pack(">I", len(payload)),  # file_size_no_padding
+            struct.pack(">I", len(payload)),  # encrypted_size
             b"\x01" * 16,  # iv
             b"\x00" * 64,  # decrypted_key_digest
             b"\x00" * 64,  # decrypted_digest
@@ -41,6 +43,23 @@ def test_chunk_calculation(file_size: int, prefix: bytes, suffix: bytes):
     assert chunk is not None
     assert chunk.start_offset == len(prefix)
     assert chunk.end_offset == len(prefix) + len(image)
+
+
+def test_size_that_is_not_a_multiple_of_the_cipher_block(tmp_path: Path):
+    content = bytes(range(250)) * 10
+    encryptor = Cipher(algorithms.AES(KEY), modes.CBC(b"\x01" * 16)).encryptor()
+    payload = encryptor.update(content + bytes(-len(content) % 16))
+    image = build_image(len(content), payload)
+
+    chunk = calculate_chunk(SHRSHandler, image + b"S" * 2000)
+
+    assert chunk is not None
+    assert chunk.end_offset == len(image)
+
+    inpath = tmp_path / "image"
+    inpath.write_bytes(image)
+    SHRSHandler.EXTRACTOR.extract(inpath, tmp_path)
+    assert (tmp_path / "image.decrypted").read_bytes() == content
 
 
 def test_truncated_image():
