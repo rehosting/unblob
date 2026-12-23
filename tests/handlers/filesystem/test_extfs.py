@@ -1,4 +1,8 @@
+import stat
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from unblob.file_utils import File
 from unblob.finder import search_chunks
@@ -58,3 +62,27 @@ def test_reduced_oss_fuzz_extfs_input_is_rejected_without_exception_reports(
 
     assert chunks == []
     assert task_result.reports == []
+
+
+@pytest.mark.usefixtures("setuid_allowed")
+def test_permissions_are_kept(tmp_path: Path):
+    modes = {"tmp": 0o1777, 'tmp/a "quoted" name': 0o4711, "readonly": 0o2555}
+    source = tmp_path / "source"
+    (source / "tmp").mkdir(parents=True)
+    (source / 'tmp/a "quoted" name').touch()
+    (source / "readonly").mkdir()
+    (source / "link").symlink_to("/etc/passwd")
+    for name, mode in modes.items():
+        (source / name).chmod(mode)
+    image = tmp_path / "image.ext4"
+    subprocess.run(
+        ["mke2fs", "-q", "-t", "ext4", "-d", str(source), str(image), "4M"], check=True
+    )
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+
+    EXTHandler.EXTRACTOR.extract(image, outdir)
+
+    assert {
+        name: stat.S_IMODE((outdir / name).stat().st_mode) for name in modes
+    } == modes

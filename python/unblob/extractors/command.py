@@ -5,7 +5,12 @@ from typing import TYPE_CHECKING
 
 from structlog import get_logger
 
-from unblob.models import DirectoryExtractor, ExtractError, Extractor
+from unblob.models import (
+    DirectoryExtractor,
+    ExtractError,
+    Extractor,
+    ExtractResult,
+)
 from unblob.report import (
     ExtractCommandFailedReport,
     ExtractorDependencyNotFoundReport,
@@ -33,7 +38,7 @@ class Command(Extractor):
         self._command_template = [executable, *args]
         self._stdout = stdout
 
-    def extract(self, inpath: Path, outdir: Path):
+    def extract(self, inpath: Path, outdir: Path) -> ExtractResult | None:
         cmd = self._make_extract_command(inpath, outdir)
         command = shlex.join(cmd)
         logger.debug("Running extract command", command=command)

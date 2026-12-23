@@ -1,11 +1,16 @@
+import os
+import re
+import subprocess
 from pathlib import Path
 
 from structlog import get_logger
 
-from unblob.file_utils import InvalidInputFormat
+from unblob.file_utils import FileSystem, InvalidInputFormat
 
 from ...extractors import Command
+from ...extractors.command import COMMAND_TIMEOUT
 from ...models import (
+    ExtractResult,
     File,
     HandlerDoc,
     HandlerType,
@@ -14,12 +19,17 @@ from ...models import (
     StructHandler,
     ValidChunk,
 )
+from ...report import Report
 
 logger = get_logger()
 
 
 EXT_BLOCK_SIZE = 0x400
 MAGIC_OFFSET = 0x438
+
+# The start of what the stat command of debugfs prints about an inode:
+#   Inode: 13   Type: regular    Mode:  04755   Flags: 0x80000
+DEBUGFS_MODE_RE = re.compile(rb"Inode: \d+ +Type: .*? +Mode: +([0-7]+)")
 
 OS_LIST = [
     (0x0, "Linux"),
@@ -50,6 +60,55 @@ class ExtFSExtractor(Command):
     def _make_extract_command(self, inpath: Path, outdir: Path):
         escaped_outdir = Path(str(outdir).replace('"', '""'))
         return super()._make_extract_command(inpath, escaped_outdir)
+
+    def extract(self, inpath: Path, outdir: Path):
+        result = super().extract(inpath, outdir)
+        try:
+            problems = self._restore_special_mode_bits(inpath, outdir)
+        except Exception:
+            logger.warning("Failed to restore ext permissions", exc_info=True)
+            return result
+        return ExtractResult(reports=[*(result.reports if result else []), *problems])
+
+    @staticmethod
+    def _restore_special_mode_bits(inpath: Path, outdir: Path) -> list[Report]:
+        """Set the permissions again, as rdump drops setuid, setgid and sticky."""
+        paths = [
+            path
+            for path in outdir.rglob("*")
+            if not path.is_symlink() and (path.is_file() or path.is_dir())
+        ]
+        # Deepest first, the parent may deny access to its children.
+        paths.sort(key=lambda path: len(path.parts), reverse=True)
+
+        # The requests are written to stdin, as the sandbox does not let us create
+        # a script file. Quotes are escaped the same way as for rdump.
+        requests = b"".join(
+            b'stat "/%s"\n' % os.fsencode(path.relative_to(outdir)).replace(b'"', b'""')
+            for path in paths
+        )
+        process = subprocess.run(
+            ["debugfs", str(inpath)],
+            input=requests,
+            capture_output=True,
+            timeout=COMMAND_TIMEOUT,
+            check=False,
+        )
+
+        modes = DEBUGFS_MODE_RE.findall(process.stdout)
+        if len(modes) != len(paths):
+            # it is not known which mode belongs to which file
+            logger.warning(
+                "Can not restore ext permissions, some of them are missing",
+                files=len(paths),
+                modes=len(modes),
+            )
+            return []
+
+        fs = FileSystem(outdir)
+        for path, mode in zip(paths, modes, strict=True):
+            fs.chmod(path.relative_to(outdir), int(mode, 8))
+        return fs.problems
 
 
 class EXTHandler(StructHandler):
