@@ -1,9 +1,12 @@
+import stat
 import struct
+from pathlib import Path
 
 import pytest
 
-from unblob.file_utils import Endian, File
+from unblob.file_utils import Endian, File, FileSystem
 from unblob.handlers.filesystem.yaffs import (
+    YAFFS1Parser,
     YAFFS2Chunk,
     YAFFS2Entry,
     YAFFS2Parser,
@@ -156,3 +159,49 @@ def test_chunk_found_at_non_zero_offset(image: bytes, prefix_len: int):
     assert chunk is not None
     assert chunk.start_offset == prefix_len
     assert chunk.end_offset == prefix_len + len(image)
+
+
+@pytest.mark.usefixtures("setuid_allowed")
+def test_permissions_are_kept(tmp_path: Path):
+    parser = make_parser(b"\x00" * PAGE_SIZE)
+    parser.init_tree()
+    modes = {"tmp": 0o041777, "tmp/file": 0o104666, "readonly": 0o040555}
+    for object_id, (name, mode, parent_id) in enumerate(
+        [
+            ("tmp", modes["tmp"], 1),
+            ("file", modes["tmp/file"], 2),
+            ("readonly", modes["readonly"], 1),
+        ],
+        start=2,
+    ):
+        parser.insert_entry(
+            YAFFS2Entry(
+                object_type=YaffsObjectType.DIRECTORY
+                if stat.S_ISDIR(mode)
+                else YaffsObjectType.FILE,
+                object_id=object_id,
+                parent_obj_id=parent_id,
+                name=name,
+                st_mode=mode,
+            )
+        )
+    root_mode = tmp_path.stat().st_mode
+
+    parser.extract(FileSystem(tmp_path))
+
+    assert tmp_path.stat().st_mode == root_mode
+    assert {name: stat.S_IMODE((tmp_path / name).stat().st_mode) for name in modes} == {
+        name: stat.S_IMODE(mode) for name, mode in modes.items()
+    }
+
+
+def test_yaffs1_entry_has_mode():
+    image = bytearray(yaffs1_image())
+    struct.pack_into("<I", image, 268, 0o040755)
+
+    parser = YAFFS1Parser(File.from_bytes(bytes(image)))
+    parser.parse(store=True)
+
+    entry = parser.get_entry(1)
+    assert entry is not None
+    assert entry.st_mode == 0o040755

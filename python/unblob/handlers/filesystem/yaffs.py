@@ -476,6 +476,7 @@ class YAFFSParser:
             yield self.file[chunk.offset : chunk.offset + byte_count]
 
     def extract(self, fs: FileSystem):
+        directory_modes: dict[Path, int] = {}
         for entry in [
             self.file_entries.get_node(node)
             for node in self.file_entries.expand_tree(mode=Tree.DEPTH)
@@ -483,6 +484,13 @@ class YAFFSParser:
             if entry is None or entry.data is None:
                 continue
             self.extract_entry(entry.data, fs)
+            # 0 is not a valid st_mode, the generated root entry has it
+            if (
+                entry.data.object_type == YaffsObjectType.DIRECTORY
+                and entry.data.st_mode
+            ):
+                directory_modes[self.resolve_path(entry.data)] = entry.data.st_mode
+        fs.restore_directory_modes(directory_modes)
 
     def extract_entry(self, entry: YAFFSEntry, fs: FileSystem):
         if entry.object_type == YaffsObjectType.UNKNOWN:
@@ -500,7 +508,9 @@ class YAFFSParser:
         elif entry.object_type == YaffsObjectType.DIRECTORY:
             fs.mkdir(out_path, exist_ok=True)
         elif entry.object_type == YaffsObjectType.FILE:
-            fs.write_chunks(out_path, self.get_file_chunks(entry))
+            fs.write_chunks(
+                out_path, self.get_file_chunks(entry), mode=entry.st_mode or None
+            )
         elif entry.object_type == YaffsObjectType.SYMLINK:
             fs.create_symlink(src=Path(entry.alias), dst=out_path)
         elif entry.object_type == YaffsObjectType.HARDLINK:
@@ -658,6 +668,7 @@ class YAFFS1Parser(YAFFSParser):
             name=snull(header.name[0:128]).decode("utf-8"),
             alias=snull(header.alias.replace(b"\xff", b"")).decode("utf-8"),
             file_size=header.file_size,
+            st_mode=header.st_mode,
             equiv_id=header.equivalent_object_id,
         )
 
