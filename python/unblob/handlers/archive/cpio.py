@@ -139,6 +139,7 @@ class CPIOParserBase:
         self.start_offset = start_offset
         self.end_offset = -1
         self.entries = entries if entries is not None else []
+        self.directory_modes: dict[Path, int] = {}
 
     def read_entry_header(self) -> CPIOEntry | None:
         """Parse one entry header + name, return None at EOF."""
@@ -217,6 +218,8 @@ class CPIOParserBase:
                 self.file.seek(entry.size, io.SEEK_CUR)
             self.file.seek(content_padding, io.SEEK_CUR)
         self.end_offset = self._pad_file(self.file.tell())
+        if fs is not None:
+            fs.restore_directory_modes(self.directory_modes)
 
     def extract_entry(self, fs: FileSystem, entry: CPIOEntry):
         # There are cases where CPIO archives have duplicated entries
@@ -226,21 +229,24 @@ class CPIOParserBase:
 
         if stat.S_ISREG(entry.mode):
             fs.write_chunks(
-                entry.path, iterate_file(self.file, self.file.tell(), entry.size)
+                entry.path,
+                iterate_file(self.file, self.file.tell(), entry.size),
+                mode=entry.mode,
             )
         elif stat.S_ISLNK(entry.mode):
             payload_link = snull(self.file.read(entry.size)).decode("utf-8")
             link_target = entry.link or payload_link
             fs.create_symlink(src=Path(link_target), dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
-            fs.mkdir(entry.path, mode=entry.mode & 0o777, parents=True, exist_ok=True)
+            fs.mkdir(entry.path, parents=True, exist_ok=True)
+            self.directory_modes[entry.path] = entry.mode
             self.file.seek(entry.size, io.SEEK_CUR)
         elif (
             stat.S_ISCHR(entry.mode)
             or stat.S_ISBLK(entry.mode)
             or stat.S_ISSOCK(entry.mode)
         ):
-            fs.mknod(entry.path, mode=entry.mode & 0o777, device=entry.rdev)
+            fs.mknod(entry.path, mode=entry.mode, device=entry.rdev)
             self.file.seek(entry.size, io.SEEK_CUR)
         else:
             logger.warning("unknown file type in CPIO archive")
@@ -386,6 +392,7 @@ class PortableASCIIWithCRCParser(PortableASCIIParser):
                 for chunk in iterate_file(self.file, self.file.tell(), entry.size):
                     calculated_checksum += sum(chunk)
                     output.write(chunk)
+            fs.chmod(entry.path, entry.mode)
         elif stat.S_ISLNK(entry.mode):
             content = bytearray()
             for chunk in iterate_file(self.file, self.file.tell(), entry.size):
@@ -394,14 +401,15 @@ class PortableASCIIWithCRCParser(PortableASCIIParser):
             link_target = snull(bytes(content)).decode("utf-8")
             fs.create_symlink(src=Path(link_target), dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
-            fs.mkdir(entry.path, mode=entry.mode & 0o777, parents=True, exist_ok=True)
+            fs.mkdir(entry.path, parents=True, exist_ok=True)
+            self.directory_modes[entry.path] = entry.mode
             calculated_checksum += self._consume_checksum(entry.size)
         elif (
             stat.S_ISCHR(entry.mode)
             or stat.S_ISBLK(entry.mode)
             or stat.S_ISSOCK(entry.mode)
         ):
-            fs.mknod(entry.path, mode=entry.mode & 0o777, device=entry.rdev)
+            fs.mknod(entry.path, mode=entry.mode, device=entry.rdev)
             calculated_checksum += self._consume_checksum(entry.size)
         else:
             logger.warning("unknown file type in CPIO archive")
@@ -457,6 +465,8 @@ class StrippedCPIOParser(CPIOParserBase):
                 self.file.seek(entry.size, io.SEEK_CUR)
             self.file.seek(content_padding, io.SEEK_CUR)
         self.end_offset = self._pad_file(self.file.tell())
+        if fs is not None:
+            fs.restore_directory_modes(self.directory_modes)
 
     def _read_trailer(self) -> None:
         header_rest = self.file.read(104)

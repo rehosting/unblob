@@ -1,6 +1,7 @@
 import functools
 import io
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -560,6 +561,56 @@ class TestFileSystem:
 
         assert not (sandbox.root / "../directory").exists()
         assert sandbox.problems
+
+    @pytest.mark.usefixtures("setuid_allowed")
+    def test_write_chunks_mode(self, sandbox: FileSystem):
+        sandbox.write_chunks(Path("file"), [b"a", b"b"], mode=0o102775)
+
+        output_path = sandbox.root / "file"
+        assert output_path.read_bytes() == b"ab"
+        assert stat.S_IMODE(output_path.stat().st_mode) == 0o2775
+
+    def test_chmod_where_setuid_is_not_permitted(
+        self, sandbox: FileSystem, monkeypatch: pytest.MonkeyPatch
+    ):
+        (sandbox.root / "file").touch()
+        chmod = Path.chmod
+
+        def chmod_without_setuid(path, mode):
+            if mode & stat.S_ISUID:
+                raise PermissionError
+            chmod(path, mode)
+
+        monkeypatch.setattr(Path, "chmod", chmod_without_setuid)
+
+        sandbox.chmod(Path("file"), 0o104751)
+
+        assert stat.S_IMODE((sandbox.root / "file").stat().st_mode) == 0o751
+        assert sandbox.problems
+
+    def test_restore_directory_modes(self, sandbox: FileSystem):
+        modes = {Path("outer"): 0o040500, Path("outer/inner"): 0o041777}
+        for path, mode in modes.items():
+            sandbox.mkdir(path, mode=mode)
+        sandbox.write_bytes(Path("outer/inner/file"), b"")
+
+        sandbox.restore_directory_modes(modes)
+
+        outer = sandbox.root / "outer"
+        assert stat.S_IMODE((outer / "inner").stat().st_mode) == 0o1777
+        assert stat.S_IMODE(outer.stat().st_mode) == 0o500
+        assert sandbox.problems == []
+
+    def test_mknod_mode_ignores_umask(self, sandbox: FileSystem, monkeypatch):
+        def fake_mknod(path: Path, mode: int, device: int):  # noqa: ARG001
+            path.touch(mode=0o644)
+
+        monkeypatch.setattr(os, "mknod", fake_mknod)
+        sandbox.has_root_permissions = True
+
+        sandbox.mknod(Path("null"), mode=0o020666, device=os.makedev(1, 3))
+
+        assert stat.S_IMODE((sandbox.root / "null").stat().st_mode) == 0o666
 
     def test_mkfifo(self, sandbox: FileSystem):
         sandbox.mkfifo(Path("named_pipe"))

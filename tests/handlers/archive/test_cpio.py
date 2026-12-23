@@ -1,3 +1,4 @@
+import os
 import stat
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from unblob.file_utils import File, FileSystem, InvalidInputFormat
 from unblob.handlers.archive.cpio import (
     CPIOEntry,
     PortableASCIIParser,
+    PortableASCIIWithCRCParser,
     PortableOldASCIIParser,
     StrippedCPIOParser,
 )
@@ -105,3 +107,49 @@ def test_stripped_parser_rejects_out_of_range_file_index() -> None:
 
     with pytest.raises(InvalidInputFormat, match="file index"):
         parser.parse()
+
+
+def ascii_member(
+    name: bytes, mode: int, content: bytes = b"", magic: bytes = b"070701"
+) -> bytes:
+    checksum = sum(content) if magic == b"070702" else 0
+    fields = [0, mode, 0, 0, 1, 0, len(content), 0, 0, 1, 3, len(name) + 1, checksum]
+    member = magic + b"".join(b"%08x" % field for field in fields) + name + b"\x00"
+    member += b"\x00" * (-len(member) % 4)
+    return member + content + b"\x00" * (-len(content) % 4)
+
+
+@pytest.mark.parametrize(
+    "parser, magic",
+    [(PortableASCIIParser, b"070701"), (PortableASCIIWithCRCParser, b"070702")],
+)
+@pytest.mark.usefixtures("setuid_allowed")
+def test_permissions_are_kept(parser, magic: bytes, tmp_path: Path, monkeypatch):
+    nodes = {}
+    monkeypatch.setattr(
+        FileSystem,
+        "mknod",
+        lambda _self, path, mode, device: nodes.update({path: (mode, device)}),
+    )
+    modes = {
+        # a directory can deny writing, and it can come after its content
+        "readonly": 0o040555,
+        "readonly/setuid": 0o104755,
+        "tmp/file": 0o100666,
+        "tmp": 0o041777,
+        "setgid": 0o042770,
+    }
+    archive = b"".join(
+        ascii_member(name.encode(), mode, magic=magic) for name, mode in modes.items()
+    )
+    archive += ascii_member(b"null", 0o020666, magic=magic)
+    archive += ascii_member(b"TRAILER!!!", 0, magic=magic)
+    fs = FileSystem(tmp_path)
+
+    parser(File.from_bytes(archive), 0).parse(fs)
+
+    assert {name: stat.S_IMODE((tmp_path / name).stat().st_mode) for name in modes} == {
+        name: stat.S_IMODE(mode) for name, mode in modes.items()
+    }
+    assert nodes == {Path("null"): (0o020666, os.makedev(1, 3))}
+    assert fs.problems == []

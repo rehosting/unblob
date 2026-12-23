@@ -7,10 +7,11 @@ import mmap
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Literal, Protocol, overload
 
@@ -518,7 +519,10 @@ class FileSystem:
         self._ensure_parent_dir(safe_path)
         safe_path.write_bytes(content)
 
-    def write_chunks(self, path: Path, chunks: Iterable[bytes]):
+    def write_chunks(
+        self, path: Path, chunks: Iterable[bytes], *, mode: int | None = None
+    ):
+        """Create a file, with exactly the permission bits of mode if it is given."""
         logger.debug("creating file", file_path=path, _verbosity=3)
         safe_path = self._get_extraction_path(path, "write_chunks")
 
@@ -526,6 +530,8 @@ class FileSystem:
         with safe_path.open("wb") as f:
             for chunk in chunks:
                 f.write(chunk)
+        if mode is not None:
+            self.chmod(path, mode)
 
     def carve(self, path: Path, file: File, start_offset: int, size: int):
         logger.debug("carving file", path=path, _verbosity=3)
@@ -543,6 +549,16 @@ class FileSystem:
         safe_mode = mode | 0o700
         safe_path.mkdir(mode=safe_mode, parents=parents, exist_ok=exist_ok)
 
+    def restore_directory_modes(self, modes: Mapping[Path, int]):
+        """Set the final permission bits of directories, once their content exists.
+
+        mkdir() can not do this: a directory that denies access to its owner could
+        not be filled, and the umask and the kernel drop some of the bits.
+        """
+        # Deepest first, the parent may deny access to its children.
+        for path in sorted(modes, key=lambda path: len(path.parts), reverse=True):
+            self.chmod(path, modes[path])
+
     def mkfifo(self, path: Path, mode=0o666):
         logger.debug("creating fifo", path=path, _verbosity=3)
         safe_path = self._get_extraction_path(path, "mkfifo")
@@ -557,6 +573,8 @@ class FileSystem:
         if self.has_root_permissions:
             self._ensure_parent_dir(safe_path)
             os.mknod(safe_path, mode=mode, device=device)
+            # mknod applies the umask
+            self.chmod(path, mode)
         else:
             problem = SpecialFileExtractionProblem(
                 problem="Root privileges are required to create block and char devices.",
@@ -774,8 +792,20 @@ class FileSystem:
         """Set the right bits of a file."""
         logger.debug("change file mode bits")
         safe_path = self._get_extraction_path(path, "chmod")
+        mode = stat.S_IMODE(mode)
         try:
-            Path.chmod(safe_path, mode)
+            try:
+                safe_path.chmod(mode)
+            except PermissionError:
+                # e.g. build sandboxes do not allow setuid and setgid
+                safe_path.chmod(mode & ~(stat.S_ISUID | stat.S_ISGID))
+                self.record_problem(
+                    ExtractionProblem(
+                        problem="Setting setuid or setgid is not permitted.",
+                        resolution="Other permission bits are set.",
+                        path=str(path),
+                    )
+                )
         except FileNotFoundError:
             self.record_problem(
                 ExtractionProblem(
