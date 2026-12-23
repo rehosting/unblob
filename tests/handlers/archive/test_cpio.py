@@ -153,3 +153,18 @@ def test_permissions_are_kept(parser, magic: bytes, tmp_path: Path, monkeypatch)
     }
     assert nodes == {Path("null"): (0o020666, os.makedev(1, 3))}
     assert fs.problems == []
+
+
+@pytest.mark.parametrize(
+    "parser, magic",
+    [(PortableASCIIParser, b"070701"), (PortableASCIIWithCRCParser, b"070702")],
+)
+@pytest.mark.parametrize("target", ["./busybox", "/bin/busybox", "../../lib/"])
+def test_symlink_targets_are_kept(parser, magic: bytes, target: str, tmp_path: Path):
+    archive = ascii_member(b"sh", 0o120777, b"replaced", magic=magic)
+    archive += ascii_member(b"sh", 0o120777, target.encode(), magic=magic)
+    archive += ascii_member(b"TRAILER!!!", 0, magic=magic)
+
+    parser(File.from_bytes(archive), 0).parse(FileSystem(tmp_path))
+
+    assert os.readlink(tmp_path / "sh") == target  # noqa: PTH115

@@ -593,44 +593,44 @@ class FileSystem:
         self.record_problem(link.format_report("Potential path traversal through link"))
         return None
 
-    def _path_to_root(self, from_dir: Path) -> Path:
-        # This version does not look at the existing symlinks, so while it looks cleaner it is also
-        # somewhat less precise:
-        #
-        # os.path.relpath(self.root, start=self.root / chop_root(from_dir))
-        #
-        # In contrast, the below version looks like a kludge, but using .resolve() actually
-        # calculates the correct path in more cases, even if it can still give a bad result due
-        # to ordering of symlink creation and resolve defaulting to non-strict checking.
-        # Calculation unfortunately might fall back to the potentially wrong string interpretation,
-        # which is the same as os.path.relpath, sharing the same failure case.
-        # Ultimately we can not easily catch all symlink based path traversals here, so there
-        # still remains work for `unblob.extractor.fix_symlink()`
-        #
-        absolute_from_dir = (self.root / chop_root(from_dir)).resolve()
-        ups = len(absolute_from_dir.parts) - len(self.root.parts)
-        return Path("/".join(["."] + [".."] * ups))
+    def _find_symlink(self, path: Path) -> Path | None:
+        """Return the location of path, if there is a symlink with this name.
 
-    def create_symlink(self, src: Path, dst: Path):
-        """Create a symlink dst with the link/content/target src."""
+        The link itself is within the root, its target can be anywhere.
+        """
+        parent = self._fs_path(path.parent)
+        location = parent.absolute_path / path.name
+        return location if parent.is_safe and location.is_symlink() else None
+
+    def create_symlink(self, src: Path | str, dst: Path):
+        """Create a symlink dst with the link/content/target src.
+
+        The target is stored as it is, even if it is absolute or it leads out of
+        the root, as it is meant for the system the files were made for. All other
+        operations resolve symlinks, and do not follow them out of the root.
+        """
         logger.debug("creating symlink", file_path=dst, link_target=src, _verbosity=3)
 
-        if src.is_absolute():
-            # convert absolute paths to dst relative paths
-            # these would point to the same path if self.root would be the real root "/"
-            # but they are relocatable
-            src = self._path_to_root(dst.parent) / chop_root(src)
+        link = _FSLink(root=self.root, src=dst.parent / src, dst=dst)
+        if not link.dst.is_safe:
+            self.record_problem(
+                link.format_report("Potential path traversal through link")
+            )
+            return
 
-        safe_link = self._get_checked_link(src=dst.parent / src, dst=dst)
-
-        if safe_link:
-            dst = safe_link.dst.absolute_path
-            self._ensure_parent_dir(dst)
-            dst.symlink_to(src)
+        output_path = link.dst.absolute_path
+        self._ensure_parent_dir(output_path)
+        output_path.symlink_to(src)
 
     def create_hardlink(self, src: Path, dst: Path):
         """Create a new hardlink dst to the existing file src."""
         logger.debug("creating hardlink", file_path=dst, link_target=src, _verbosity=3)
+
+        if symlink := self._find_symlink(src):
+            # another name for a symlink is the same as another symlink
+            self.create_symlink(src=os.readlink(symlink), dst=dst)  # noqa: PTH115
+            return
+
         safe_link = self._get_checked_link(src=src, dst=dst)
 
         if safe_link:
@@ -665,7 +665,9 @@ class FileSystem:
     def unlink(self, path):
         """Delete file within extraction path."""
         logger.debug("unlink file", file_path=path, _verbosity=3)
-        safe_path = self._get_extraction_path(path, "unlink")
+        safe_path = self._find_symlink(path) or self._get_extraction_path(
+            path, "unlink"
+        )
 
         safe_path.unlink(missing_ok=True)
 

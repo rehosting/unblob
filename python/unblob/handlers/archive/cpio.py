@@ -236,7 +236,7 @@ class CPIOParserBase:
         elif stat.S_ISLNK(entry.mode):
             payload_link = snull(self.file.read(entry.size)).decode("utf-8")
             link_target = entry.link or payload_link
-            fs.create_symlink(src=Path(link_target), dst=entry.path)
+            fs.create_symlink(src=link_target, dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
             fs.mkdir(entry.path, parents=True, exist_ok=True)
             self.directory_modes[entry.path] = entry.mode
@@ -399,7 +399,7 @@ class PortableASCIIWithCRCParser(PortableASCIIParser):
                 calculated_checksum += sum(chunk)
                 content.extend(chunk)
             link_target = snull(bytes(content)).decode("utf-8")
-            fs.create_symlink(src=Path(link_target), dst=entry.path)
+            fs.create_symlink(src=link_target, dst=entry.path)
         elif stat.S_ISDIR(entry.mode):
             fs.mkdir(entry.path, parents=True, exist_ok=True)
             self.directory_modes[entry.path] = entry.mode

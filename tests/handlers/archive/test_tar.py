@@ -3,6 +3,7 @@ import os
 import stat
 import tarfile
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -622,3 +623,67 @@ def test_calculate_chunk_seven_digit_checksum():
     assert chunk is not None
     assert chunk.start_offset == 0
     assert chunk.end_offset == len(archive)
+
+
+def _extract_members(tmp_path, *members):
+    tar_path = tmp_path / "links.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        for name, member_type, value in members:
+            member = tarfile.TarInfo(name)
+            member.type = member_type
+            if member_type == tarfile.REGTYPE:
+                member.size = len(value)
+                archive.addfile(member, io.BytesIO(value))
+            else:
+                member.linkname = value
+                archive.addfile(member)
+
+    extract_root = tmp_path / "extract"
+    extractor = SafeTarFile(tar_path)
+    try:
+        extractor.extractall(extract_root)  # noqa: S202
+    finally:
+        extractor.close()
+    return extract_root, [report.problem for report in extractor.reports]
+
+
+def test_extractall_keeps_absolute_symlink_target(tmp_path):
+    extract_root, problems = _extract_members(
+        tmp_path, ("bin/sh", tarfile.SYMTYPE, "/bin/busybox")
+    )
+
+    assert (extract_root / "bin/sh").readlink() == Path("/bin/busybox")
+    assert problems == []
+
+
+def test_extractall_hardlink_to_symlink_is_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+
+    extract_root, problems = _extract_members(
+        tmp_path,
+        ("symlink", tarfile.SYMTYPE, str(outside)),
+        ("dir/hardlink", tarfile.LNKTYPE, "symlink"),
+    )
+
+    assert (extract_root / "dir/hardlink").readlink() == outside
+    assert outside.stat().st_nlink == 1
+    assert problems == []
+
+
+def test_extractall_replaces_symlink_but_not_its_target(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+
+    extract_root, problems = _extract_members(
+        tmp_path,
+        ("file", tarfile.SYMTYPE, str(outside)),
+        ("file", tarfile.REGTYPE, b"content"),
+        ("dir", tarfile.SYMTYPE, str(tmp_path)),
+        ("dir/outside", tarfile.REGTYPE, b"content"),
+    )
+
+    assert not (extract_root / "file").is_symlink()
+    assert (extract_root / "file").read_bytes() == b"content"
+    assert outside.read_bytes() == b"outside"
+    assert problems == ["Duplicate tar entry.", "Traversal attempt."]

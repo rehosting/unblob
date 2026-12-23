@@ -28,7 +28,7 @@ from unblob.file_utils import (
     round_down,
     round_up,
 )
-from unblob.report import LinkExtractionProblem, PathTraversalProblem
+from unblob.report import PathTraversalProblem
 
 
 @functools.lru_cache
@@ -645,33 +645,52 @@ class TestFileSystem:
         assert output_path.readlink() == Path("../bin/sh")
         assert sandbox.problems == []
 
-    def test_create_symlink_target_outside_sandbox(self, sandbox: FileSystem):
-        # /shell -> ../bin/sh
-        sandbox.mkdir(Path("bin"))
-        sandbox.write_bytes(Path("bin/sh"), b"posix shell")
-        sandbox.create_symlink(Path("../bin/sh"), Path("/shell"))
+    @pytest.mark.parametrize(
+        "target", ["../bin/sh", "/target file", "/symlink", "/etc/passwd", "."]
+    )
+    def test_create_symlink_target_is_kept(self, target: str, sandbox: FileSystem):
+        sandbox.create_symlink(Path(target), Path("/symlink"))
 
-        assert any(p for p in sandbox.problems if isinstance(p, LinkExtractionProblem))
-        output_path = sandbox.root / "shell"
-        assert not output_path.exists()
-        assert not output_path.is_symlink()
-
-    def test_create_symlink_absolute_paths(self, sandbox: FileSystem):
-        sandbox.write_bytes(Path("target file"), b"test content")
-        sandbox.create_symlink(Path("/target file"), Path("/symlink"))
-
-        output_path = sandbox.root / "symlink"
-        assert output_path.exists()
-        assert output_path.readlink() == Path("target file")
+        assert (sandbox.root / "symlink").readlink() == Path(target)
         assert sandbox.problems == []
 
-    def test_create_symlink_absolute_paths_self_referenced(self, sandbox: FileSystem):
-        sandbox.mkdir(Path("/etc"))
-        sandbox.create_symlink(Path("/etc/passwd"), Path("/etc/passwd"))
+    def test_symlinks_are_not_followed_out_of_the_sandbox(
+        self, sandbox: FileSystem, sandbox_parent: Path
+    ):
+        outside = sandbox_parent / "outside"
+        outside.mkdir()
+        (outside / "file").write_bytes(b"original")
+        sandbox.create_symlink(outside, Path("dir"))
+        sandbox.create_symlink(outside / "file", Path("link"))
 
-        output_path = sandbox.root / "etc/passwd"
-        assert not output_path.exists()
-        assert output_path.readlink() == Path("../etc/passwd")
+        sandbox.write_bytes(Path("dir/file"), b"changed")
+        sandbox.write_chunks(Path("link"), [b"changed"], mode=0o777)
+        sandbox.create_symlink(Path("target"), Path("dir/new"))
+        sandbox.create_hardlink(Path("dir/file"), Path("hardlink"))
+        sandbox.unlink(Path("dir/file"))
+        sandbox.restore_directory_modes({Path("dir"): 0o700})
+
+        assert [path.name for path in outside.iterdir()] == ["file"]
+        assert (outside / "file").read_bytes() == b"original"
+        assert not os.path.lexists(sandbox.root / "hardlink")
+        assert sandbox.problems
+
+    def test_unlink_symlink_to_outside(self, sandbox: FileSystem, sandbox_parent: Path):
+        outside = sandbox_parent / "outside"
+        outside.touch()
+        sandbox.create_symlink(outside, Path("link"))
+
+        sandbox.unlink(Path("link"))
+
+        assert not os.path.lexists(sandbox.root / "link")
+        assert outside.exists()
+        assert sandbox.problems == []
+
+    def test_hardlink_to_symlink(self, sandbox: FileSystem):
+        sandbox.create_symlink(Path("/etc/passwd"), Path("symlink"))
+        sandbox.create_hardlink(Path("symlink"), Path("dir/hardlink"))
+
+        assert (sandbox.root / "dir/hardlink").readlink() == Path("/etc/passwd")
         assert sandbox.problems == []
 
     def test_create_symlink_outside_sandbox(self, sandbox: FileSystem):
@@ -680,24 +699,6 @@ class TestFileSystem:
         output_path = sandbox.root / "../symlink"
         assert not os.path.lexists(output_path)
         assert sandbox.problems
-
-    def test_create_symlink_path_traversal(
-        self, sandbox: FileSystem, sandbox_parent: Path
-    ):
-        """Document a remaining path traversal scenario through a symlink chain.
-
-        unblob.extractor.fix_symlinks() exists to cover up cases like this.
-        """
-        (sandbox_parent / "outer-secret").write_text("private key")
-
-        # The path traversal is possible because at the creation of "secret" "future" does not exist
-        # so it is not yet possible to determine if it will be a symlink to be allowed or not.
-        # When the order of the below 2 lines are changed, the path traversal is recognized and prevented.
-        sandbox.create_symlink(Path("future/../outer-secret"), Path("secret"))
-        sandbox.create_symlink(Path("."), Path("future"))
-
-        assert sandbox.problems == []
-        assert (sandbox.root / "secret").read_text() == "private key"
 
     def test_create_hardlink(self, sandbox: FileSystem):
         output_path = sandbox.root / "hardlink"

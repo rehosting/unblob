@@ -28,6 +28,7 @@ from unblob.report import (
     ExtractCommandFailedReport,
     FileMagicReport,
     HandledBlobReport,
+    MaliciousSymlinkRemoved,
     Report,
     StatReport,
     UnknownChunkReport,
@@ -117,3 +118,6 @@ UCLDecompressor
 
 SevenZipMetadataReport.version_major
 SevenZipMetadataReport.version_minor
+
+# Not created anymore, but it is in the reports of earlier versions
+MaliciousSymlinkRemoved

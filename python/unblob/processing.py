@@ -15,7 +15,7 @@ from unblob import math_tools as mt
 from unblob.handlers import BUILTIN_DIR_HANDLERS, BUILTIN_HANDLERS, Handlers
 
 from .extractor import carve_unknown_chunk, carve_valid_chunk, fix_extracted_directory
-from .file_utils import InvalidInputFormat, iterate_file
+from .file_utils import InvalidInputFormat, is_safe_path, iterate_file
 from .finder import search_chunks
 from .logging import noformat
 from .models import (
@@ -372,6 +372,16 @@ class _DirectoryTask:
                 if multi_file is None:
                     continue
 
+                if not all(
+                    is_safe_path(self.config.extract_root, path)
+                    for path in multi_file.paths
+                ):
+                    logger.warning(
+                        "Ignoring files linked from outside of the extraction directory",
+                        paths=multi_file.paths,
+                    )
+                    continue
+
                 multi_file.handler = dir_handler
 
                 self._check_conflicting_files(multi_file, processed_paths)
@@ -454,7 +464,7 @@ class _DirectoryTask:
 
         self.result.add_report(multi_file.as_report(extraction_reports))
 
-        fix_extracted_directory(extract_dir, self.result)
+        fix_extracted_directory(extract_dir)
 
         return extract_dir
 
@@ -667,7 +677,7 @@ class _FileTask:
             return False
 
         if self.config.skip_extraction:
-            fix_extracted_directory(extract_dir, self.result)
+            fix_extracted_directory(extract_dir)
             return False
 
         extraction_reports = []
@@ -693,7 +703,7 @@ class _FileTask:
         self.result.add_report(chunk.as_report(extraction_reports))
 
         # we want to get consistent partial output even in case of unforeseen problems
-        fix_extracted_directory(extract_dir, self.result)
+        fix_extracted_directory(extract_dir)
         delete_empty_extract_dir(extract_dir)
 
         if extract_dir.exists():

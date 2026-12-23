@@ -651,6 +651,28 @@ def test_multi_file_processing(
     ) | set(files2)
 
 
+def test_multi_file_linked_from_outside_is_not_read(
+    tmp_path: Path,
+    multi_file_extraction_config: ExtractionConfig,
+    extraction_root: Path,
+):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    symlink = zipfile.ZipInfo("test.part1")
+    symlink.create_system = 3  # unix
+    symlink.external_attr = 0o120777 << 16
+    input_file = tmp_path / "input"
+    with zipfile.ZipFile(input_file, "w") as zf:
+        zf.writestr("test.part0", data=b"AA")
+        zf.writestr(symlink, data=str(outside))
+
+    process_file(multi_file_extraction_config, input_file)
+
+    directory = extraction_root / "input_extract"
+    assert (directory / "test.part1").readlink() == outside
+    assert not (directory / "test_extract").exists()
+
+
 def test_multi_file_extracted_files_processing(
     multi_volume_zip: Path,
     multi_file_extraction_config: ExtractionConfig,

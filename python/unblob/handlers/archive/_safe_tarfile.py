@@ -95,6 +95,11 @@ def open_safe_tarfile(
     )
 
 
+def is_symlink_within(basedir: Path, path: Path) -> bool:
+    """Tell if path is a symlink located in basedir, wherever it points to."""
+    return path.is_symlink() and is_safe_path(basedir, path.parent)
+
+
 class SafeTarFile:
     def __init__(self, inpath: Path):
         self.inpath = inpath
@@ -152,8 +157,16 @@ class SafeTarFile:
             )
             tarinfo.name = str(Path(tarinfo.name).relative_to("/"))
 
+        target_path = extract_root / tarinfo.name
+        # a symlink with the same name will be replaced, so its target does not matter
+        replaces_symlink = not tarinfo.isdir() and is_symlink_within(
+            extract_root, target_path
+        )
+
         # prevent traversal attempts through file name
-        if not is_safe_path(basedir=extract_root, path=extract_root / tarinfo.name):
+        if not replaces_symlink and not is_safe_path(
+            basedir=extract_root, path=target_path
+        ):
             self.record_problem(
                 tarinfo,
                 "Traversal attempt.",
@@ -161,52 +174,25 @@ class SafeTarFile:
             )
             return
 
-        # prevent traversal attempts through links
-        if tarinfo.islnk() or tarinfo.issym():
-            if Path(tarinfo.linkname).is_absolute():
-                if tarinfo.islnk():
-                    link_path = Path(tarinfo.linkname)
-                    relative_linkname = str(link_path.relative_to(link_path.anchor))
-                else:
-                    root = extract_root.resolve()
-                    path = (extract_root / tarinfo.name).resolve()
+        if tarinfo.islnk() and not self._prepare_hardlink(tarinfo, extract_root):
+            return
 
-                    if path.parts[: len(root.parts)] != root.parts:
-                        self.record_problem(
-                            tarinfo,
-                            "Absolute path conversion to extraction relative failed - would escape root.",
-                            "Skipped.",
-                        )
-                        return
+        # Absolute symlink targets are kept: they are meant for the system the
+        # archive was made for, and nothing is extracted through them.
+        if (
+            tarinfo.issym()
+            and not Path(tarinfo.linkname).is_absolute()
+            and not is_safe_path(
+                basedir=extract_root, path=target_path.parent / tarinfo.linkname
+            )
+        ):
+            self.record_problem(
+                tarinfo,
+                "Traversal attempt through link path.",
+                "Skipped.",
+            )
+            return
 
-                    depth = max(0, len(path.parts) - len(root.parts) - 1)
-                    relative_linkname = (
-                        "/".join([".."] * depth) or "."
-                    ) + tarinfo.linkname
-
-                assert not Path(relative_linkname).is_absolute()
-                self.record_problem(
-                    tarinfo,
-                    "Absolute path as link target.",
-                    "Converted to extraction relative path.",
-                )
-                tarinfo.linkname = relative_linkname
-
-            # Symbolic link targets are relative to the link's parent, while tar
-            # hard link targets are relative to the extraction root.
-            if tarinfo.islnk():
-                resolved_path = extract_root / tarinfo.linkname
-            else:
-                resolved_path = (extract_root / tarinfo.name).parent / tarinfo.linkname
-            if not is_safe_path(basedir=extract_root, path=resolved_path):
-                self.record_problem(
-                    tarinfo,
-                    "Traversal attempt through link path.",
-                    "Skipped.",
-                )
-                return
-
-        target_path = extract_root / tarinfo.name
         # directories are special: we can not set their metadata now + they might also be already existing
         if tarinfo.isdir():
             # save (potentially duplicate) dir metadata for applying at the end of the extraction
@@ -214,7 +200,7 @@ class SafeTarFile:
             target_path.mkdir(parents=True, exist_ok=True)
             return
 
-        if target_path.exists():
+        if replaces_symlink or target_path.exists():
             self.record_problem(
                 tarinfo,
                 "Duplicate tar entry.",
@@ -223,6 +209,37 @@ class SafeTarFile:
             target_path.unlink()
 
         self.tarfile.extract(tarinfo, extract_root)
+
+    def _prepare_hardlink(self, tarinfo: tarfile.TarInfo, extract_root: Path) -> bool:
+        """Make sure that a hard link is made to an extracted file.
+
+        Returns False if it can not be extracted.
+        """
+        link_path = Path(tarinfo.linkname)
+        if link_path.is_absolute():
+            self.record_problem(
+                tarinfo,
+                "Absolute path as link target.",
+                "Converted to extraction relative path.",
+            )
+            tarinfo.linkname = str(link_path.relative_to(link_path.anchor))
+
+        # hard link targets are relative to the extraction root
+        source_path = extract_root / tarinfo.linkname
+        if is_symlink_within(extract_root, source_path):
+            # another name for a symlink is the same as another symlink
+            tarinfo.type = tarfile.SYMTYPE
+            tarinfo.linkname = os.readlink(source_path)  # noqa: PTH115
+            return True
+
+        if not is_safe_path(basedir=extract_root, path=source_path):
+            self.record_problem(
+                tarinfo,
+                "Traversal attempt through link path.",
+                "Skipped.",
+            )
+            return False
+        return True
 
     def fix_directories(self, extract_root):
         """Complete directory extraction.

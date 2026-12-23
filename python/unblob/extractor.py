@@ -6,9 +6,8 @@ from pathlib import Path
 
 from structlog import get_logger
 
-from .file_utils import carve, is_safe_path
-from .models import Chunk, File, PaddingChunk, TaskResult, UnknownChunk, ValidChunk
-from .report import MaliciousSymlinkRemoved
+from .file_utils import carve
+from .models import Chunk, File, PaddingChunk, UnknownChunk, ValidChunk
 
 logger = get_logger()
 
@@ -43,63 +42,20 @@ def fix_permission(path: Path):
         path.chmod(path.stat().st_mode | mask)
 
 
-def is_recursive_link(path: Path) -> bool:
-    try:
-        path.resolve()
-    except RuntimeError:
-        return True
-    return False
+def fix_symlink(path: Path, outdir: Path):
+    """Restore an absolute target that the extractor moved below outdir.
 
-
-def fix_symlink(path: Path, outdir: Path, task_result: TaskResult) -> Path:
-    """Rewrites absolute symlinks to point within the extraction directory (outdir).
-
-    If it's not a relative symlink it is either removed it it attempts
-    to traverse outside of the extraction directory or rewritten to be
-    fully portable (no mention of the extraction directory in the link
-    value).
+    7z does this. All other targets are kept, as they are part of what was
+    extracted, and they are meant for the system the files were made for.
     """
-    if is_recursive_link(path):
-        logger.error("Symlink loop identified, removing", path=path)
-        error_report = MaliciousSymlinkRemoved(
-            link=path.as_posix(), target=path.readlink().as_posix()
-        )
-        task_result.add_report(error_report)
+    target = os.readlink(path)  # noqa: PTH115
+    prefix = f"{outdir}/"
+    if f"{target}/".startswith(prefix):
         path.unlink()
-        return path
-
-    raw_target = os.readlink(path)  # noqa: PTH115
-    if not raw_target:
-        logger.error("Symlink with empty target, removing.")
-        path.unlink()
-        return path
-
-    target = Path(raw_target)
-    if target.is_absolute():
-        target = Path(target.as_posix().lstrip("/"))
-    else:
-        target = path.resolve()
-
-    # Check the value that is written back: relpath collapses ".." lexically, while
-    # resolve() follows symlinks, so "/a/../../b" with "a" -> "x/y" resolves inside
-    # outdir but would be rewritten to "../b".
-    relative_target = os.path.relpath(outdir.joinpath(target), start=path.parent)
-    safe = is_safe_path(outdir, path.parent / relative_target)
-
-    if not safe:
-        logger.error("Path traversal attempt through symlink, removing", target=target)
-        error_report = MaliciousSymlinkRemoved(
-            link=path.as_posix(), target=target.as_posix()
-        )
-        task_result.add_report(error_report)
-        path.unlink()
-    else:
-        path.unlink()
-        path.symlink_to(relative_target)
-    return path
+        path.symlink_to("/" + target[len(prefix) :])
 
 
-def fix_extracted_directory(outdir: Path, task_result: TaskResult):
+def fix_extracted_directory(outdir: Path):
     def _fix_extracted_directory(directory: Path):
         if not directory.exists():
             return
@@ -107,7 +63,7 @@ def fix_extracted_directory(outdir: Path, task_result: TaskResult):
             try:
                 fix_permission(path)
                 if path.is_symlink():
-                    fix_symlink(path, outdir, task_result)
+                    fix_symlink(path, outdir)
                     continue
                 if path.is_dir():
                     _fix_extracted_directory(path)
