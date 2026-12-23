@@ -1,10 +1,16 @@
 import binascii
 import io
+import os
+import re
+import stat
+import struct
+from pathlib import Path
 
 from structlog import get_logger
 
 from unblob.file_utils import (
     Endian,
+    FileSystem,
     InvalidInputFormat,
     convert_int16,
     read_until_past,
@@ -13,6 +19,7 @@ from unblob.file_utils import (
 
 from ...extractors import Command
 from ...models import (
+    ExtractResult,
     File,
     HandlerDoc,
     HandlerType,
@@ -43,6 +50,90 @@ XREF = JFFS2_FEATURE_INCOMPAT | JFFS2_NODE_ACCURATE | 9
 
 JFFS2_NODETYPES = {DIRENT, INODE, CLEANMARKER, PADDING, SUMMARY, XATTR, XREF}
 
+NODE_HEADER_FORMAT = "HHII"  # magic, nodetype, totlen, hdr_crc
+DIRENT_FORMAT = "IIIIB"  # pino, version, ino, mctime, nsize
+DIRENT_NAME_OFFSET = 40
+INODE_FORMAT = "III"  # ino, version, mode
+NODE_HEADER_LEN = 12
+MAX_PATH_DEPTH = 100
+
+
+def calculate_crc(data: bytes) -> int:
+    return (binascii.crc32(data, -1) ^ -1) & 0xFFFFFFFF
+
+
+def iterate_nodes(content: bytes, byte_order: str):
+    """Yield the type and content of each node after its header."""
+    magics = [struct.pack(f"{byte_order}H", magic) for magic in (0x1985, 0x1984)]
+    pattern = re.compile(b"|".join(map(re.escape, magics)))
+    position = 0
+    while match := pattern.search(content, position):
+        start = match.start()
+        header = content[start : start + NODE_HEADER_LEN]
+        if len(header) < NODE_HEADER_LEN:
+            return
+        _, node_type, length, crc = struct.unpack(
+            byte_order + NODE_HEADER_FORMAT, header
+        )
+        if length < NODE_HEADER_LEN or crc != calculate_crc(header[:-4]):
+            position = start + 1
+            continue
+        yield node_type, content[start + NODE_HEADER_LEN : start + length]
+        position = start + round_up(length, BLOCK_ALIGNMENT)
+
+
+def resolve_path(names: dict[int, tuple[int, int, bytes]], inode: int) -> Path:
+    parts = []
+    while inode in names and len(parts) < MAX_PATH_DEPTH:
+        _, inode, name = names[inode]
+        parts.append(os.fsdecode(name))
+    return Path(*reversed(parts))
+
+
+def read_directory_modes(content: bytes) -> dict[Path, int]:
+    is_little_endian = content[:2] in (b"\x85\x19", b"\x84\x19")
+    byte_order = "<" if is_little_endian else ">"
+    # The highest version of each inode number is the current one.
+    names: dict[int, tuple[int, int, bytes]] = {}  # version, parent, name
+    modes: dict[int, tuple[int, int]] = {}  # version, mode
+
+    for node_type, node in iterate_nodes(content, byte_order):
+        if node_type == DIRENT and len(node) >= DIRENT_NAME_OFFSET - NODE_HEADER_LEN:
+            parent, version, inode, _, name_len = struct.unpack_from(
+                byte_order + DIRENT_FORMAT, node
+            )
+            name_start = DIRENT_NAME_OFFSET - NODE_HEADER_LEN
+            name = node[name_start : name_start + name_len]
+            if inode not in names or version > names[inode][0]:
+                names[inode] = version, parent, name
+        elif node_type == INODE and len(node) >= struct.calcsize(INODE_FORMAT):
+            inode, version, mode = struct.unpack_from(byte_order + INODE_FORMAT, node)
+            if inode not in modes or version > modes[inode][0]:
+                modes[inode] = version, mode
+
+    # the root directory has no name
+    return {
+        resolve_path(names, inode): mode
+        for inode, (_, mode) in modes.items()
+        if stat.S_ISDIR(mode) and inode in names
+    }
+
+
+class JFFS2Extractor(Command):
+    """Set the permissions of directories, as jefferson does that only for files."""
+
+    def extract(self, inpath: Path, outdir: Path):
+        super().extract(inpath, outdir)
+        fs = FileSystem(outdir)
+        fs.restore_directory_modes(
+            {
+                path: mode
+                for path, mode in read_directory_modes(inpath.read_bytes()).items()
+                if (outdir / path).is_dir()
+            }
+        )
+        return ExtractResult(reports=fs.problems)
+
 
 class _JFFS2Base(StructHandler):
     C_DEFINITIONS = r"""
@@ -59,7 +150,7 @@ class _JFFS2Base(StructHandler):
 
     BIG_ENDIAN_MAGIC = 0x19_85
 
-    EXTRACTOR = Command("jefferson", "-v", "-f", "-d", "{outdir}", "{inpath}")
+    EXTRACTOR = JFFS2Extractor("jefferson", "-v", "-f", "-d", "{outdir}", "{inpath}")
 
     def guess_endian(self, file: File) -> Endian:
         magic = convert_int16(file.read(2), Endian.BIG)
@@ -68,7 +159,7 @@ class _JFFS2Base(StructHandler):
         return endian
 
     def valid_header(self, header, node_start_offset: int, eof: int) -> bool:
-        header_crc = (binascii.crc32(header.dumps()[:-4], -1) ^ -1) & 0xFFFFFFFF
+        header_crc = calculate_crc(header.dumps()[:-4])
         check_crc = True
 
         if header.nodetype not in JFFS2_NODETYPES:

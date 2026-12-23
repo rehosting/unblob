@@ -1,4 +1,8 @@
 import binascii
+import stat
+import struct
+import zlib
+from pathlib import Path
 
 import pytest
 
@@ -284,3 +288,46 @@ def test_valid_header_old(header, node_start_offset: int, eof: int, expected: bo
 def test_invalid_crc(header):
     header.hdr_crc += 1
     assert old_handler.valid_header(header, 0, NODE_SIZE) is False
+
+
+@pytest.mark.parametrize("byte_order", ["<", ">"])
+def test_directory_permissions_are_kept(byte_order: str, tmp_path: Path):
+    def crc(data: bytes) -> int:
+        return zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF
+
+    def pack(fmt: str, *values: int) -> bytes:
+        return struct.pack(byte_order + fmt, *values)
+
+    def node(node_type: int, fields: bytes, data: bytes) -> bytes:
+        header = pack("HHI", 0x1985, node_type, 12 + len(fields) + 8 + len(data))
+        fields = header + pack("I", crc(header)) + fields
+        # the two checksums are in a different order, but one of them is always 0
+        content = fields + pack("I", crc(fields)) + pack("I", crc(data)) + data
+        return content + b"\xff" * (-len(content) % 4)
+
+    def dirent(parent: int, version: int, inode: int, name: bytes) -> bytes:
+        fields = pack("IIIIBBxx", parent, version, inode, 0, len(name), 4)
+        return node(0xE001, fields, name)
+
+    def inode(number: int, version: int, mode: int) -> bytes:
+        fields = pack("IIIHH", number, version, mode, 0, 0) + bytes(32)
+        return node(0xE002, fields, b"")
+
+    image = tmp_path / "image.jffs2"
+    image.write_bytes(
+        dirent(1, 1, 2, b"readonly")
+        + inode(2, 2, 0o040555)
+        + inode(2, 1, 0o040700)
+        + dirent(2, 1, 3, b"tmp")
+        + inode(3, 1, 0o041777)
+        # an inode without a name
+        + inode(4, 1, 0o040700)
+    )
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+
+    result = JFFS2NewHandler.EXTRACTOR.extract(image, outdir)
+
+    assert result.reports == []
+    assert stat.S_IMODE((outdir / "readonly").stat().st_mode) == 0o555
+    assert stat.S_IMODE((outdir / "readonly/tmp").stat().st_mode) == 0o1777
