@@ -55,6 +55,10 @@ final: prev:
               tag = "2.4.0";
               hash = "sha256-SOJuk2JY952g6O3Tn2YA4Z3mYOnusERXmsHbfzD44kE=";
             };
+            # 2.4.0 has no setup.py, and older nixpkgs build arpy with one.
+            format = null;
+            pyproject = true;
+            build-system = [ python-final.setuptools ];
             nativeCheckInputs = [ python-final.pytest ];
           };
     })
