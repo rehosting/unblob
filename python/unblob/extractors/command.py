@@ -81,7 +81,7 @@ class Command(Extractor):
             )
             raise ExtractError(error_report) from None
         except subprocess.TimeoutExpired as e:
-            error_report = ExtractorTimedOut(cmd=e.cmd, timeout=e.timeout)
+            error_report = ExtractorTimedOut(cmd=command, timeout=e.timeout)
             logger.error(
                 "Extract command timed out.",
                 **error_report.model_dump(),
