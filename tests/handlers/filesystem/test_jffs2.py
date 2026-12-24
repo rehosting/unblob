@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from unblob.file_utils import Endian, File
-from unblob.handlers.filesystem.jffs2 import JFFS2NewHandler, JFFS2OldHandler
+from unblob.handlers.filesystem.jffs2 import (
+    JFFS2NewHandler,
+    JFFS2OldHandler,
+    read_directory_modes,
+)
 from unblob.testing import unhex
 
 VALID_JFFS2_NEW_LE_HEADER_CONTENT = unhex(
@@ -322,6 +326,17 @@ def test_directory_permissions_are_kept(byte_order: str, tmp_path: Path):
         + inode(3, 1, 0o041777)
         # an inode without a name
         + inode(4, 1, 0o040700)
+        # moved to a directory with lower versions
+        + dirent(1, 9, 5, b"old")
+        + dirent(3, 1, 5, b"moved")
+        + dirent(1, 10, 0, b"old")
+        + inode(5, 1, 0o040750)
+        # deleted, and made again
+        + dirent(1, 11, 6, b"again")
+        + dirent(1, 12, 0, b"again")
+        + dirent(1, 13, 7, b"again")
+        + inode(7, 1, 0o040711)
+        + inode(6, 1, 0o040700)
     )
     outdir = tmp_path / "out"
     outdir.mkdir()
@@ -331,3 +346,7 @@ def test_directory_permissions_are_kept(byte_order: str, tmp_path: Path):
     assert result.reports == []
     assert stat.S_IMODE((outdir / "readonly").stat().st_mode) == 0o555
     assert stat.S_IMODE((outdir / "readonly/tmp").stat().st_mode) == 0o1777
+    assert stat.S_IMODE((outdir / "again").stat().st_mode) == 0o711
+    assert read_directory_modes(image.read_bytes())[Path("readonly/tmp/moved")] == (
+        0o040750
+    )

@@ -37,7 +37,17 @@ final: prev:
   # jefferson stops at the first file name that is not valid UTF-8, and the rest
   # of the file system is missing. Drop the patch once this is fixed there.
   jefferson = prev.jefferson.overridePythonAttrs (super: {
-    patches = (super.patches or [ ]) ++ [ ./jefferson-non-utf8-names.patch ];
+    patches = (super.patches or [ ]) ++ [
+      ./jefferson-non-utf8-names.patch
+      # It also keeps one name for each inode, so hard links are missing, deleted
+      # files are back, and a file replaced by a rename has its old content.
+      ./jefferson-names.patch
+    ];
+    doCheck = true;
+    nativeCheckInputs = (super.nativeCheckInputs or [ ]) ++ [
+      final.python3Packages.pytestCheckHook
+      final.python3Packages.pytest-cov-stub
+    ];
   });
 
   pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [

@@ -82,10 +82,10 @@ def iterate_nodes(content: bytes, byte_order: str):
         position = start + round_up(length, BLOCK_ALIGNMENT)
 
 
-def resolve_path(names: dict[int, tuple[int, int, bytes]], inode: int) -> Path:
+def resolve_path(names: dict[int, tuple[int, bytes]], inode: int) -> Path:
     parts = []
     while inode in names and len(parts) < MAX_PATH_DEPTH:
-        _, inode, name = names[inode]
+        inode, name = names[inode]
         parts.append(os.fsdecode(name))
     return Path(*reversed(parts))
 
@@ -93,9 +93,11 @@ def resolve_path(names: dict[int, tuple[int, int, bytes]], inode: int) -> Path:
 def read_directory_modes(content: bytes) -> dict[Path, int]:
     is_little_endian = content[:2] in (b"\x85\x19", b"\x84\x19")
     byte_order = "<" if is_little_endian else ">"
-    # The highest version of each inode number is the current one.
-    names: dict[int, tuple[int, int, bytes]] = {}  # version, parent, name
+    # The highest version of each name in a directory and of each inode number is the
+    # current one. The inode number of a deleted name is 0.
+    inodes: dict[tuple[int, bytes], tuple[int, int]] = {}  # version, inode
     modes: dict[int, tuple[int, int]] = {}  # version, mode
+    versions: dict[int, int] = {}
 
     for node_type, node in iterate_nodes(content, byte_order):
         if node_type == DIRENT and len(node) >= DIRENT_NAME_OFFSET - NODE_HEADER_LEN:
@@ -104,12 +106,20 @@ def read_directory_modes(content: bytes) -> dict[Path, int]:
             )
             name_start = DIRENT_NAME_OFFSET - NODE_HEADER_LEN
             name = node[name_start : name_start + name_len]
-            if inode not in names or version > names[inode][0]:
-                names[inode] = version, parent, name
+            key = (parent, name)
+            if key not in inodes or version > inodes[key][0]:
+                inodes[key] = version, inode
         elif node_type == INODE and len(node) >= struct.calcsize(INODE_FORMAT):
             inode, version, mode = struct.unpack_from(byte_order + INODE_FORMAT, node)
             if inode not in modes or version > modes[inode][0]:
                 modes[inode] = version, mode
+
+    # a directory has one name, unless there are two file systems after each other
+    names = {}
+    for key, (version, inode) in inodes.items():
+        if inode != 0 and (inode not in names or version > versions[inode]):
+            names[inode] = key
+            versions[inode] = version
 
     # the root directory has no name
     return {
