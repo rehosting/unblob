@@ -1,0 +1,319 @@
+diff --git a/jefferson/jffs2.py b/jefferson/jffs2.py
+--- a/jefferson/jffs2.py
++++ b/jefferson/jffs2.py
+@@ -1,5 +1,6 @@
+ import binascii
+ import contextlib
++import itertools
+ import mmap
+ import os
+ import stat
+@@ -263,14 +264,7 @@
+                     dirent = parse_dirent(
+                         content[offset : offset + unknown_node.totlen], offset
+                     )
+-                    if dirent.ino in fs[JFFS2_NODETYPE_DIRENT]:
+-                        if (
+-                            dirent.version
+-                            > fs[JFFS2_NODETYPE_DIRENT][dirent.ino].version
+-                        ):
+-                            fs[JFFS2_NODETYPE_DIRENT][dirent.ino] = dirent
+-                    else:
+-                        fs[JFFS2_NODETYPE_DIRENT][dirent.ino] = dirent
++                    fs[JFFS2_NODETYPE_DIRENT].setdefault(dirent.ino, []).append(dirent)
+                     if verbose:
+                         print("0x%08X:" % (offset), dirent)
+                 elif unknown_node.nodetype == JFFS2_NODETYPE_INODE:
+@@ -318,17 +312,69 @@
+     return item.version
+ 
+ 
++def current_dirents(dirents):
++    """Return the newest dirent of each name, without the deleted names.
++
++    An inode has several names if there are hard links to it. Versions are counted
++    for each directory, so they can only be compared within one.
++    """
++
++    def is_valid(dirent):
++        return dirent.node_crc_match and dirent.name_crc_match
++
++    dirents = list(dirents)
++    # a damaged dirent is only used for an inode that has no other, and never deletes
++    intact = {0} | {dirent.ino for dirent in dirents if is_valid(dirent)}
++    newest = {}
++    for dirent in dirents:
++        if not is_valid(dirent) and dirent.ino in intact:
++            continue
++        key = (dirent.pino, dirent.name)
++        rank = (is_valid(dirent), dirent.version)
++        if key not in newest or rank > newest[key][0]:
++            newest[key] = rank, dirent
++    return [dirent for _, dirent in newest.values() if dirent.ino != 0]
++
++
++def is_hard_link(dirent):
++    """Tell another name of a file from one of another file system in the image.
++
++    If there are two, one after the other, both use the same inode numbers.
++    """
++    file_type = dirent.type << 12
++    return file_type != stat.S_IFDIR and {
++        stat.S_IFMT(inode.mode) for inode in dirent.inodes
++    } == {file_type}
++
++
++def link_file(source, target_path):
++    """Make a hard link, if there is a source and the file system allows it."""
++    if source is None:
++        return False
++    try:
++        os.link(source, target_path)
++    except OSError:
++        return False
++    return True
++
++
+ def dump_fs(fs, target):
+     node_dict = {}
++    written = {}
++    dirents = current_dirents(itertools.chain(*fs[JFFS2_NODETYPE_DIRENT].values()))
++    deleted = set(fs[JFFS2_NODETYPE_DIRENT]) - {d.ino for d in dirents} - {0}
++
++    for dirent in dirents:
++        dirent.inodes = sorted(
++            fs[JFFS2_NODETYPE_INODE].get(dirent.ino, []), key=sort_version
++        )
++        other = node_dict.get(dirent.ino)
++        if other is None or dirent.version > other.version:
++            node_dict[dirent.ino] = dirent
+ 
+-    for dirent in fs[JFFS2_NODETYPE_DIRENT].values():
+-        dirent.inodes = []
+-        for ino, inodes in fs[JFFS2_NODETYPE_INODE].items():
+-            if ino == dirent.ino:
+-                dirent.inodes = sorted(inodes, key=sort_version)
+-        node_dict[dirent.ino] = dirent
+-
+-    for dirent in fs[JFFS2_NODETYPE_DIRENT].values():
++    for dirent in dirents:
++        if node_dict[dirent.ino] is not dirent and not is_hard_link(dirent):
++            continue
+         pnode_pino = dirent.pino
+         pnodes = []
+         for _ in range(100):
+@@ -337,6 +383,9 @@
+             pnode = node_dict[pnode_pino]
+             pnode_pino = pnode.pino
+             pnodes.append(pnode)
++        if pnode_pino in deleted:
++            # left over from a directory that was deleted
++            continue
+         pnodes.reverse()
+ 
+         node_names = []
+@@ -369,10 +418,13 @@
+                     if not os.path.isfile(target_path):
+                         if not os.path.isdir(os.path.dirname(target_path)):
+                             os.makedirs(os.path.dirname(target_path))
++                        if link_file(written.get(dirent.ino), target_path):
++                            break
+                         with open(target_path, "wb") as fd:
+                             for inode in dirent.inodes:
+                                 fd.seek(inode.offset)
+                                 fd.write(inode.data)
++                        written[dirent.ino] = target_path
+                     os.chmod(target_path, stat.S_IMODE(inode.mode))
+                     break
+                 elif stat.S_ISCHR(inode.mode):
+diff --git a/tests/test_names.py b/tests/test_names.py
+--- /dev/null
++++ b/tests/test_names.py
+@@ -0,0 +1,187 @@
++import os
++import stat
++import struct
++
++import pytest
++
++from jefferson import jffs2
++from jefferson.jffs2 import extract_jffs2, mtd_crc
++
++FILE = stat.S_IFREG | 0o640
++DIR = stat.S_IFDIR | 0o755
++
++
++@pytest.fixture(params=["<", ">"])
++def extract(request, tmp_path):
++    """Extract an image of dirents (parent, version, inode, name) and inodes."""
++
++    def pack(fmt, *values):
++        return struct.pack(request.param + fmt, *values)
++
++    def node(node_type, fields, data, damaged=False):
++        header = pack("HHI", 0x1985, node_type, 12 + len(fields) + 8 + len(data))
++        fields = header + pack("I", mtd_crc(header)) + fields
++        checksums = [mtd_crc(fields) ^ damaged, mtd_crc(data)]
++        if node_type == 0xE002:
++            checksums.reverse()
++        content = fields + pack("II", *checksums) + data
++        return content + b"\xff" * (-len(content) % 4)
++
++    def extract(dirents, inodes, types={}):
++        content = b""
++        for parent, version, inode, name, *damaged in dirents:
++            file_type = types.get(name, stat.S_IFMT(inodes.get(inode, (0,))[0]) >> 12)
++            fields = pack("IIIIBBxx", parent, version, inode, 0, len(name), file_type)
++            content += node(0xE001, fields, name, *damaged)
++        for number, (mode, data) in inodes.items():
++            fields = pack(
++                "IIIHHIIIIIIIBBH",
++                number,
++                1,
++                mode,
++                0,
++                0,
++                len(data),
++                0,
++                0,
++                0,
++                0,
++                len(data),
++                len(data),
++                0,
++                0,
++                0,
++            )
++            content += node(0xE002, fields, data)
++        image = tmp_path / "image"
++        # the last header has to be followed by something to be found
++        image.write_bytes(content + b"\xff" * 16)
++        root = tmp_path / "root"
++        root.mkdir()
++        assert extract_jffs2(image, root, 0) == 0
++        return root
++
++    return extract
++
++
++def tree(root):
++    return {
++        str(path.relative_to(root)): path.read_bytes()
++        for path in root.rglob("*")
++        if path.is_file()
++    }
++
++
++@pytest.mark.parametrize("refused", [False, True])
++def test_hard_links(extract, monkeypatch, refused):
++    if refused:
++
++        def link(*_):
++            raise OSError(18, "Invalid cross-device link")
++
++        monkeypatch.setattr(jffs2.os, "link", link)
++    root = extract(
++        [
++            (1, 1, 2, b"a"),
++            (1, 2, 3, b"b"),
++            (2, 1, 4, b"one"),
++            (2, 2, 4, b"two"),
++            (3, 1, 4, b"three"),
++            (3, 2, 5, b"symlink"),
++            (2, 3, 5, b"same"),
++        ],
++        {
++            2: (DIR, b""),
++            3: (DIR, b""),
++            4: (FILE, b"data"),
++            5: (stat.S_IFLNK | 0o777, b"missing"),
++        },
++    )
++
++    assert tree(root) == dict.fromkeys(("a/one", "a/two", "b/three"), b"data")
++    for name in tree(root):
++        file_stat = (root / name).stat()
++        assert stat.S_IMODE(file_stat.st_mode) == 0o640
++        assert file_stat.st_nlink == (1 if refused else 3)
++    assert os.readlink(root / "b/symlink") == os.readlink(root / "a/same") == "missing"
++
++
++def test_deleted_name(extract):
++    root = extract(
++        # not in the order of the versions
++        [
++            (1, 3, 0, b"gone"),
++            (1, 1, 2, b"gone"),
++            (1, 2, 3, b"kept"),
++            (1, 4, 3, b"link"),
++            (1, 5, 0, b"link"),
++            (1, 6, 0, b"back"),
++            (1, 7, 4, b"back"),
++        ],
++        {2: (FILE, b"gone"), 3: (FILE, b"kept"), 4: (FILE, b"back")},
++    )
++
++    assert tree(root) == {"kept": b"kept", "back": b"back"}
++
++
++def test_renamed_files(extract):
++    root = extract(
++        [
++            (1, 90, 2, b"a"),
++            (1, 91, 3, b"b"),
++            # to a directory with lower versions
++            (2, 50, 4, b"old"),
++            (3, 2, 4, b"new"),
++            (2, 51, 0, b"old"),
++            # over another file
++            (1, 92, 5, b"config"),
++            (1, 93, 6, b"config.tmp"),
++            (1, 94, 6, b"config"),
++            (1, 95, 0, b"config.tmp"),
++        ],
++        {
++            2: (DIR, b""),
++            3: (DIR, b""),
++            4: (FILE, b"moved"),
++            5: (FILE, b"before"),
++            6: (FILE, b"after"),
++        },
++    )
++
++    assert tree(root) == {"b/new": b"moved", "config": b"after"}
++
++
++def test_deleted_directory(extract):
++    root = extract(
++        [(1, 1, 2, b"dir"), (2, 1, 3, b"file"), (1, 2, 0, b"dir")],
++        {2: (DIR, b""), 3: (FILE, b"data")},
++    )
++
++    assert list(root.iterdir()) == []
++
++
++def test_damaged_dirents(extract):
++    root = extract(
++        [
++            (1, 1, 2, b"file"),
++            (1, 2, 0, b"file", True),
++            (1, 3, 2, b"fi\x01e", True),
++            # the only name of this inode
++            (1, 4, 3, b"other", True),
++        ],
++        {2: (FILE, b"file"), 3: (FILE, b"other")},
++    )
++
++    assert tree(root) == {"file": b"file", "other": b"other"}
++
++
++def test_two_file_systems(extract):
++    # one after the other, so that the inode numbers do not belong together
++    root = extract(
++        [(1, 1, 2, b"a"), (2, 1, 3, b"file"), (1, 1, 2, b"b"), (1, 1, 3, b"c")],
++        {2: (DIR, b""), 3: (FILE, b"data")},
++        types={b"c": 4},
++    )
++
++    assert tree(root) == {"a/file": b"data"}
++    assert [path.name for path in root.iterdir()] == ["a"]
