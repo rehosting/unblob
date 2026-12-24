@@ -1,4 +1,5 @@
 import errno
+import os
 from pathlib import Path
 
 import pytest
@@ -42,3 +43,24 @@ def setuid_allowed(tmp_path_factory):
         if e.errno != errno.EPERM:
             raise
         pytest.skip("setuid is not permitted here")
+
+
+@pytest.fixture
+def refuse_links(monkeypatch):
+    """Refuse links and renames between directories, as Landlock does before Linux 5.19."""
+    rename = os.rename
+
+    def refuse(function):
+        def wrapper(src, dst, **kwargs):
+            if (
+                os.path.lexists(src)
+                and (function is rename or not os.path.lexists(dst))
+                and Path(src).parent != Path(dst).parent
+            ):
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), src, None, dst)
+            return function(src, dst, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(os, "link", refuse(os.link))
+    monkeypatch.setattr(os, "rename", refuse(rename))

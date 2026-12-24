@@ -132,7 +132,7 @@ class UBIFSHandler(StructHandler):
 
 class UBIExtractor(Command):
     def extract(self, inpath: Path, outdir: Path):
-        super().extract(inpath, outdir)
+        result = super().extract(inpath, outdir)
         # ubireader_extract_images creates a superfluous directory named
         # after the UBI file (inpath here), so we simply move the files up
         # and delete the remaining directory.
@@ -140,6 +140,7 @@ class UBIExtractor(Command):
         for file_path in superfluous_dir_path.iterdir():
             shutil.move(file_path.as_posix(), outdir.as_posix())
         shutil.rmtree(superfluous_dir_path.as_posix())
+        return result
 
 
 class UBIHandler(Handler):

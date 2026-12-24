@@ -12,6 +12,7 @@ from unblob.file_utils import (
     FileSystem,
     InvalidInputFormat,
     StructParser,
+    copy_node,
     iterate_file,
 )
 from unblob.models import (
@@ -556,12 +557,81 @@ class BTRFSParser:
                 dst.write(chunk)
 
 
+class _StreamFileSystem(FileSystem):
+    """Keeps copies made in place of hard links the same as their target.
+
+    A stream makes the links of a file before it writes its content.
+    """
+
+    def __init__(self, root: Path):
+        super().__init__(root)
+        self._copies: dict[Path, Path] = {}
+
+    def _copy_link_target(self, link) -> bool:
+        copied = super()._copy_link_target(link)
+        if copied:
+            self._copies[link.dst.absolute_path] = link.src.absolute_path
+        return copied
+
+    def _get_extraction_path(self, path: Path, path_use_description: str) -> Path:
+        # all names of a file stand for the original
+        path = super()._get_extraction_path(path, path_use_description)
+        return self._copies.get(path, path)
+
+    def create_hardlink(self, src: Path, dst: Path):
+        original = self._copies.get(self._fs_path(src).absolute_path)
+        super().create_hardlink(
+            original.relative_to(self.root) if original else src, dst
+        )
+
+    def _refresh(self, original: Path) -> list[Path]:
+        copies = [copy for copy, target in self._copies.items() if target == original]
+        for copy in copies:
+            if original.is_file() and copy.is_file():
+                copy.chmod(0o600)
+                copy_node(original, copy, original.lstat())
+        return copies
+
+    def _forget(self, path: Path):
+        """Prepare for path to be replaced or removed."""
+        if self._copies.pop(path, None):
+            return
+        copies = self._refresh(path)
+        for copy in copies:
+            del self._copies[copy]
+        for copy in copies[1:]:
+            self._copies[copy] = copies[0]
+
+    def unlink(self, path):
+        name = self._fs_path(path).absolute_path
+        self._forget(name)
+        super().unlink(path)
+
+    def rename(self, src: Path, dst: Path):
+        old, new = (self._fs_path(path).absolute_path for path in (src, dst))
+        self._forget(new)
+
+        def moved(path: Path) -> Path:
+            return new / path.relative_to(old) if path.is_relative_to(old) else path
+
+        copies = {moved(copy): moved(target) for copy, target in self._copies.items()}
+        # both are names here, and not the file that they stand for
+        self._copies = {}
+        super().rename(src, dst)
+        self._copies = copies
+
+    def finish(self):
+        for original in set(self._copies.values()):
+            self._refresh(original)
+
+
 class BTRFSStreamExtractor(Extractor):
     def extract(self, inpath: Path, outdir: Path) -> ExtractResult:
-        fs = FileSystem(outdir)
+        fs = _StreamFileSystem(outdir)
         with File.from_path(inpath) as file:
             btrfs_parser = BTRFSParser(file, 0)
             btrfs_parser.replay(fs)
+        fs.finish()
         return ExtractResult(reports=fs.problems)
 
 
