@@ -123,7 +123,7 @@ class JFFS2Extractor(Command):
     """Set the permissions of directories, as jefferson does that only for files."""
 
     def extract(self, inpath: Path, outdir: Path):
-        super().extract(inpath, outdir)
+        result = super().extract(inpath, outdir)
         fs = FileSystem(outdir)
         fs.restore_directory_modes(
             {
@@ -132,7 +132,7 @@ class JFFS2Extractor(Command):
                 if (outdir / path).is_dir()
             }
         )
-        return ExtractResult(reports=fs.problems)
+        return ExtractResult(reports=[*result.reports, *fs.problems])
 
 
 class _JFFS2Base(StructHandler):

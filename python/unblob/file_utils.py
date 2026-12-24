@@ -1,4 +1,5 @@
 import enum
+import errno
 import functools
 import hashlib
 import io
@@ -28,6 +29,8 @@ from .report import (
     SpecialFileExtractionProblem,
 )
 
+# Copies in place of hard links take space that the image does not account for.
+MAX_COPIED_LINK_SIZE = 4 * 1024**3
 DEFAULT_BUFSIZE = shutil.COPY_BUFSIZE  # type: ignore
 logger = get_logger()
 
@@ -465,6 +468,70 @@ class _FSLink:
         )
 
 
+def copy_node(src: Path, dst: Path, src_stat: os.stat_result):
+    """Copy a file that is not a directory, with its owner, mode and times.
+
+    An existing regular file is overwritten in place.
+    """
+    mode = src_stat.st_mode
+    if stat.S_ISREG(mode):
+        unreadable = not os.access(src, os.R_OK)
+        if unreadable:
+            src.chmod(stat.S_IMODE(mode) | stat.S_IRUSR)
+        try:
+            shutil.copyfile(src, dst, follow_symlinks=False)
+        finally:
+            if unreadable:
+                src.chmod(stat.S_IMODE(mode))
+    elif stat.S_ISLNK(mode):
+        dst.symlink_to(os.readlink(src))  # noqa: PTH115
+    elif stat.S_ISFIFO(mode):
+        dst.unlink(missing_ok=True)
+        os.mkfifo(dst)
+    else:
+        # as for a link, only root gets here with a device, and nobody with a directory
+        dst.unlink(missing_ok=True)
+        os.mknod(dst, mode, src_stat.st_rdev)
+    _copy_metadata(src, dst, src_stat)
+
+
+def _copy_metadata(src: Path, dst: Path, src_stat: os.stat_result):
+    if os.geteuid() == 0:
+        # before the mode, as this clears setuid and setgid
+        os.chown(dst, src_stat.st_uid, src_stat.st_gid, follow_symlinks=False)
+    shutil.copystat(src, dst, follow_symlinks=False)
+    # reading src has changed its access time
+    os.utime(
+        dst, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns), follow_symlinks=False
+    )
+
+
+def _move(src: Path, dst: Path):
+    """Rename src, or copy it if the kernel refuses to rename between directories."""
+    try:
+        src.rename(dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    else:
+        return
+
+    src_stat = src.lstat()
+    if stat.S_ISDIR(src_stat.st_mode):
+        # like rename, replace an empty directory
+        if dst.is_dir() and not dst.is_symlink():
+            dst.rmdir()
+        dst.mkdir()
+        for child in list(src.iterdir()):
+            _move(child, dst / child.name)
+        _copy_metadata(src, dst, src_stat)
+        src.rmdir()
+    else:
+        dst.unlink(missing_ok=True)
+        copy_node(src, dst, src_stat)
+        src.unlink()
+
+
 class FileSystem:
     """Restricts file system operations to a directory.
 
@@ -483,6 +550,7 @@ class FileSystem:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.problems = []
+        self._copied_link_size = 0
 
     def record_problem(self, problem: ExtractionProblem):
         self.problems.append(problem)
@@ -638,7 +706,12 @@ class FileSystem:
                 src = safe_link.src.absolute_path
                 dst = safe_link.dst.absolute_path
                 self._ensure_parent_dir(dst)
-                dst.hardlink_to(src)
+                try:
+                    dst.hardlink_to(src)
+                except OSError as e:
+                    if e.errno != errno.EXDEV:
+                        raise
+                    self._copy_link_target(safe_link)
             except FileNotFoundError:
                 self.record_problem(
                     safe_link.format_report("Hard link target does not exist.")
@@ -648,6 +721,59 @@ class FileSystem:
                     "Not enough privileges to create hardlink to block/char device."
                 )
                 self.record_problem(safe_link.format_report(not_enough_privileges))
+
+    def _copy_link_target(self, link: _FSLink) -> bool:
+        """Copy the target of a hard link that the kernel refused with EXDEV.
+
+        Before Linux 5.19 Landlock refuses every link and rename between two
+        directories, whatever the sandbox allows.
+        """
+        src, dst = link.src.absolute_path, link.dst.absolute_path
+        src_stat = src.lstat()
+        if stat.S_ISREG(src_stat.st_mode):
+            if self._copied_link_size + src_stat.st_size > MAX_COPIED_LINK_SIZE:
+                self.record_problem(
+                    link.format_report("Too much data in copies of hard links.")
+                )
+                return False
+            self._copied_link_size += src_stat.st_size
+        copy_node(src, dst, src_stat)
+        return True
+
+    def fill_hardlink(self, src: Path, dst: Path):
+        """Turn the empty file dst, made in place of a hard link to src, into a copy.
+
+        If that is not possible, dst is removed and the problem is recorded.
+        """
+        link = _FSLink(root=self.root, src=src, dst=dst)
+        if not link.dst.is_safe:
+            return
+        parent = link.dst.absolute_path.parent
+        parent_stat = parent.stat()
+        locked = not os.access(parent, os.W_OK | os.X_OK)
+        try:
+            if locked:
+                parent.chmod(stat.S_IMODE(parent_stat.st_mode) | stat.S_IRWXU)
+            if not self._fill(link, self._find_symlink(src)):
+                self.unlink(dst)
+        except (FileNotFoundError, PermissionError) as e:
+            self.record_problem(link.format_report(f"No copy: {e.strerror}."))
+            self.unlink(dst)
+        finally:
+            if locked:
+                parent.chmod(stat.S_IMODE(parent_stat.st_mode))
+            os.utime(parent, ns=(parent_stat.st_atime_ns, parent_stat.st_mtime_ns))
+
+    def _fill(self, link: _FSLink, symlink: Path | None) -> bool:
+        dst = link.dst.absolute_path
+        if symlink:
+            dst.unlink()
+            copy_node(symlink, dst, symlink.lstat())
+            return True
+        if not self._get_checked_link(link.src.relative_path, link.dst.relative_path):
+            return False
+        dst.chmod(0o600)
+        return self._copy_link_target(link)
 
     def open(
         self, path, mode: Literal["wb+", "rb+", "xb+"] = "wb+"
@@ -691,7 +817,7 @@ class FileSystem:
         safe_dst = self._get_extraction_path(dst, "rename dst")
         self._ensure_parent_dir(safe_dst)
         try:
-            safe_src.rename(safe_dst)
+            _move(safe_src, safe_dst)
         except FileNotFoundError:
             self.record_problem(
                 ExtractionProblem(problem=f"{safe_dst} not found", resolution="Skipped")

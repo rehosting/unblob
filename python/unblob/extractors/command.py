@@ -17,6 +17,8 @@ from unblob.report import (
     ExtractorTimedOut,
 )
 
+from .links import handle_refused_links
+
 if TYPE_CHECKING:
     import io
 
@@ -38,7 +40,7 @@ class Command(Extractor):
         self._command_template = [executable, *args]
         self._stdout = stdout
 
-    def extract(self, inpath: Path, outdir: Path) -> ExtractResult | None:
+    def extract(self, inpath: Path, outdir: Path) -> ExtractResult:
         cmd = self._make_extract_command(inpath, outdir)
         command = shlex.join(cmd)
         logger.debug("Running extract command", command=command)
@@ -54,13 +56,16 @@ class Command(Extractor):
                 stdout_file = (outdir / self._stdout).open(mode="wb", buffering=0)
                 cleanup = stdout_file.close
 
-            res = subprocess.run(
-                cmd,
-                stdout=stdout_file,
-                stderr=subprocess.PIPE,
-                timeout=COMMAND_TIMEOUT,
-                check=False,
-            )
+            with handle_refused_links(outdir) as links:
+                res = subprocess.run(
+                    cmd,
+                    stdout=stdout_file,
+                    stderr=subprocess.PIPE,
+                    timeout=COMMAND_TIMEOUT,
+                    check=False,
+                    **links.run_args,
+                )
+                problems = links.copy_targets(res.stderr + (res.stdout or b""))
             if res.returncode != 0:
                 error_report = ExtractCommandFailedReport(
                     command=command,
@@ -70,7 +75,8 @@ class Command(Extractor):
                 )
 
                 logger.error("Extract command failed", **error_report.model_dump())
-                raise ExtractError(error_report)
+                raise ExtractError(error_report, *problems)
+            return ExtractResult(reports=problems)
         except FileNotFoundError:
             error_report = ExtractorDependencyNotFoundReport(
                 dependencies=self.get_dependencies()
@@ -81,7 +87,7 @@ class Command(Extractor):
             )
             raise ExtractError(error_report) from None
         except subprocess.TimeoutExpired as e:
-            error_report = ExtractorTimedOut(cmd=e.cmd, timeout=e.timeout)
+            error_report = ExtractorTimedOut(cmd=command, timeout=e.timeout)
             logger.error(
                 "Extract command timed out.",
                 **error_report.model_dump(),

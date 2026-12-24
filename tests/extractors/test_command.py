@@ -6,7 +6,11 @@ import pytest
 from unblob.extractors import Command
 from unblob.extractors.command import InvalidCommandTemplate
 from unblob.models import ExtractError
-from unblob.report import ExtractCommandFailedReport, ExtractorDependencyNotFoundReport
+from unblob.report import (
+    ExtractCommandFailedReport,
+    ExtractorDependencyNotFoundReport,
+    ExtractorTimedOut,
+)
 
 
 def test_command_templating():
@@ -110,3 +114,13 @@ def test_command_not_found(tmpdir: Path):
             dependencies=["this-command-should-not-exist-in-any-system"],
         )
     ]
+
+
+def test_command_timeout_is_reported(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("unblob.extractors.command.COMMAND_TIMEOUT", 0.1)
+
+    with pytest.raises(ExtractError) as excinfo:
+        Command("sleep", "60").extract(Path("foo"), tmp_path)
+
+    [report] = excinfo.value.reports
+    assert isinstance(report, ExtractorTimedOut)

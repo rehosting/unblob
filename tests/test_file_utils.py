@@ -28,7 +28,7 @@ from unblob.file_utils import (
     round_down,
     round_up,
 )
-from unblob.report import PathTraversalProblem
+from unblob.report import LinkExtractionProblem, PathTraversalProblem
 
 
 @functools.lru_cache
@@ -728,6 +728,84 @@ class TestFileSystem:
 
         assert not os.path.lexists(output_path)
         assert sandbox.problems
+
+    @pytest.mark.usefixtures("refuse_links")
+    def test_refused_hardlink_is_copied(self, sandbox: FileSystem):
+        sandbox.write_chunks(Path("dir/file"), [b"content"], mode=0o111)
+        source = sandbox.root / "dir/file"
+        os.utime(source, (1, 2))
+
+        sandbox.create_hardlink(Path("dir/file"), Path("other/hardlink"))
+        sandbox.create_hardlink(Path("dir/file"), Path("dir/hardlink"))
+
+        copy = sandbox.root / "other/hardlink"
+        assert copy.stat().st_ino != source.stat().st_ino
+        for path in (source, copy):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o111
+            assert path.stat().st_mtime == 2
+            path.chmod(0o400)
+            assert path.read_bytes() == b"content"
+        # links within a directory are possible
+        assert (sandbox.root / "dir/hardlink").stat().st_ino == source.stat().st_ino
+        assert sandbox.problems == []
+
+    @pytest.mark.usefixtures("refuse_links")
+    def test_refused_hardlink_target_outside_sandbox(
+        self, sandbox: FileSystem, sandbox_parent: Path
+    ):
+        (sandbox_parent / "outside").write_bytes(b"secret")
+        sandbox.create_symlink(sandbox_parent, Path("escape"))
+
+        sandbox.create_hardlink(Path("../outside"), Path("dir/link1"))
+        sandbox.create_hardlink(Path("escape/outside"), Path("dir/link2"))
+        sandbox.write_bytes(Path("dir/link3"), b"")
+        sandbox.fill_hardlink(Path("../outside"), Path("dir/link3"))
+
+        assert not list(sandbox.root.glob("dir/link*"))
+        assert [type(problem) for problem in sandbox.problems] == [
+            LinkExtractionProblem
+        ] * 3
+
+    @pytest.mark.usefixtures("refuse_links")
+    def test_refused_hardlink_target_missing(self, sandbox: FileSystem):
+        sandbox.create_hardlink(Path("missing"), Path("dir/hardlink"))
+
+        assert not os.path.lexists(sandbox.root / "dir/hardlink")
+        assert len(sandbox.problems) == 1
+
+    @pytest.mark.usefixtures("refuse_links")
+    def test_refused_hardlink_copies_are_limited(
+        self, sandbox: FileSystem, monkeypatch
+    ):
+        monkeypatch.setattr("unblob.file_utils.MAX_COPIED_LINK_SIZE", 10)
+        sandbox.write_bytes(Path("file"), b"123456")
+
+        sandbox.create_hardlink(Path("file"), Path("dir/first"))
+        sandbox.create_hardlink(Path("file"), Path("dir/second"))
+
+        assert (sandbox.root / "dir/first").exists()
+        assert not (sandbox.root / "dir/second").exists()
+        assert len(sandbox.problems) == 1
+
+    @pytest.mark.usefixtures("refuse_links")
+    def test_refused_rename(self, sandbox: FileSystem):
+        sandbox.write_chunks(Path("old/sub/file"), [b"content"], mode=0o640)
+        sandbox.create_symlink(Path("file"), Path("old/sub/symlink"))
+        sandbox.mkfifo(Path("old/sub/fifo"))
+        sandbox.write_bytes(Path("new/file"), b"replaced")
+        os.utime(sandbox.root / "old/sub", (1, 2))
+
+        sandbox.rename(Path("old/sub"), Path("new/sub"))
+        sandbox.rename(Path("new/sub/file"), Path("new/file"))
+
+        assert not (sandbox.root / "old/sub").exists()
+        names = {path.name for path in (sandbox.root / "new/sub").iterdir()}
+        assert names == {"fifo", "symlink"}
+        assert (sandbox.root / "new/sub/symlink").readlink() == Path("file")
+        assert (sandbox.root / "new/sub/fifo").is_fifo()
+        assert (sandbox.root / "new/file").read_bytes() == b"content"
+        assert stat.S_IMODE((sandbox.root / "new/file").stat().st_mode) == 0o640
+        assert sandbox.problems == []
 
     @pytest.mark.parametrize("path", [Path("ok-path"), Path("../outside-path")])
     def test_open(self, path: Path, sandbox: FileSystem):

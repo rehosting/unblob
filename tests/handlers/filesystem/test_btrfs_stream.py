@@ -9,7 +9,11 @@ from unblob.file_utils import (
     InvalidInputFormat,
     StructParser,
 )
-from unblob.handlers.filesystem.btrfs_stream import C_DEFINITIONS, BTRFSParser
+from unblob.handlers.filesystem.btrfs_stream import (
+    C_DEFINITIONS,
+    BTRFSParser,
+    _StreamFileSystem,
+)
 
 STREAM_HEADER = b"btrfs-stream\x00" + (2).to_bytes(4, "little")
 
@@ -39,3 +43,33 @@ def test_encoded_write_rejects_data_len_underflow(tmp_path: Path):
     header = StructParser(C_DEFINITIONS).parse("cmd_header_t", file, Endian.LITTLE)
     with pytest.raises(InvalidInputFormat):
         parser.replay_encoded_write(FileSystem(tmp_path), header)
+
+
+@pytest.mark.usefixtures("refuse_links")
+def test_copied_hardlinks_have_the_final_content(tmp_path: Path):
+    fs = _StreamFileSystem(tmp_path)
+
+    # a stream links, moves and removes names before the content is there
+    fs.write_bytes(Path("a/file"), b"")
+    for name in ("b/link", "c/removed", "d/link"):
+        fs.create_hardlink(Path("a/file"), Path(name))
+    fs.unlink(Path("c/removed"))
+    fs.rename(Path("d"), Path("e/d"))
+    with fs.open(Path("a/file"), "rb+") as f:
+        f.write(b"content")
+    with fs.open(Path("b/link"), "rb+") as f:
+        f.seek(7)
+        f.write(b" more")
+    fs.create_hardlink(Path("b/link"), Path("f/link"))
+    fs.unlink(Path("a/file"))
+    fs.chmod(Path("e/d/link"), 0o440)
+    fs.utime(Path("f/link"), (1, 2))
+    fs.finish()
+
+    files = sorted(p for p in tmp_path.rglob("*") if not p.is_dir())
+    assert files == [tmp_path / p for p in ("b/link", "e/d/link", "f/link")]
+    for path in files:
+        assert path.read_bytes() == b"content more"
+        assert path.stat().st_mode & 0o777 == 0o440
+        assert path.stat().st_mtime == 2
+    assert fs.problems == []

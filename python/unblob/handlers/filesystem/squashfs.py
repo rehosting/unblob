@@ -63,7 +63,7 @@ class SquashFSExtractor(Extractor):
             ]
         )
         extractor = Command(executable, *commands_args)
-        extractor.extract(inpath, outdir)
+        return extractor.extract(inpath, outdir)
 
     def get_dependencies(self) -> list[str]:
         return [self.EXECUTABLE, self.V4BE_EXECUTABLE]

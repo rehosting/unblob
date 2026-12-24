@@ -22,9 +22,16 @@
   upx,
   zstd,
   versionCheckHook,
+  runCommandCC,
 }:
 
 let
+  # Lets extractors go on where the kernel refuses a hard link
+  linkPlaceholder = runCommandCC "link-placeholder" { } ''
+    mkdir -p $out/lib
+    $CC -shared -fPIC -O2 -Wall -Werror -o $out/lib/link-placeholder.so ${./nix/link-placeholder.c} -ldl
+  '';
+
   # These dependencies are only added to PATH
   runtimeDeps = [
     e2fsprogs-nofortify
@@ -125,6 +132,11 @@ python3.pkgs.buildPythonApplication {
     "PATH"
     ":"
     (lib.makeBinPath runtimeDeps)
+  ]
+  ++ lib.optionals stdenvNoCC.isLinux [
+    "--set-default"
+    "UNBLOB_LINK_PRELOAD"
+    "${linkPlaceholder}/lib/link-placeholder.so"
   ];
 
   nativeCheckInputs =
@@ -138,6 +150,10 @@ python3.pkgs.buildPythonApplication {
       versionCheckHook
     ]
     ++ runtimeDeps;
+
+  preCheck = lib.optionalString stdenvNoCC.isLinux ''
+    export UNBLOB_LINK_PRELOAD=${linkPlaceholder}/lib/link-placeholder.so
+  '';
 
   pytestFlags = [
     "--timeout=600"
