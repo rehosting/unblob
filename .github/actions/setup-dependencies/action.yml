@@ -19,7 +19,14 @@ runs:
   steps:
     - if: inputs.install-test-deps == 'true'
       name: Install 3rd party dependencies
-      run: sudo ./install-deps.sh
+      run: |
+        # install-deps.sh upgrades every package. Upgrading php-fpm fails on the
+        # ubuntu-26.04 runner image, and nothing here needs PHP.
+        php=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'php*' 2>/dev/null | awk '$1 == "ii" {print $2}' || true)
+        if [ -n "$php" ]; then
+          sudo apt-mark hold $php
+        fi
+        sudo ./install-deps.sh
       shell: bash
 
     - name: Setup sccache # for speeding up Rust builds
